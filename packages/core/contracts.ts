@@ -404,7 +404,7 @@ export interface ProposalInput {
   hints?: ReadonlyArray<string>;
 }
 
-export type ReplyDecision = "customer_right" | "customer_wrong" | "ask_customer";
+export type ReplyDecision = "customer_right" | "customer_wrong" | "ask_customer" | "wrap_up";
 
 export interface PolishInput {
   text: string;

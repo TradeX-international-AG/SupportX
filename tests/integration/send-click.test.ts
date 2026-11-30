@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { after, afterEach, describe, it } from "node:test";
 import { setSendEnabled, verifyReplyRoute } from "../../packages/services/connections.ts";
 import type { ServiceError } from "../../packages/services/context.ts";
-import { dispatchOutbox, editDraft, sendDraft } from "../../packages/services/replies.ts";
+import { dispatchOutbox, editDraft, requestRedraft, sendDraft } from "../../packages/services/replies.ts";
+import { drainJobs } from "../../packages/services/worker.ts";
 import { many, one } from "../../packages/storage/db.ts";
 import { caseByThread, closeDb, createHarness, currentDraft, loadDemoMails, seedWorkspace, syncAndDrain, type Harness } from "./harness.ts";
 
@@ -85,5 +86,29 @@ describe("Senden ohne Freigabeschritt", () => {
     await h!.ctx.db.query("UPDATE drafts SET issues = $2::jsonb WHERE id = $1", [draft.id, JSON.stringify([{ severity: "warn", code: "test", message: "Testhinweis" }])]);
     await rejectsWith(sendDraft(h!.ctx, s.agent, draft.id, { expectedVersion: draft.version, acknowledgeWarnings: false }), "WARNINGS_NOT_ACKNOWLEDGED");
     assert.ok(await sendDraft(h!.ctx, s.agent, draft.id, { expectedVersion: draft.version, acknowledgeWarnings: true }));
+  });
+
+  it("Erledigt with an open Amazon question: a closing reply with thanks, the case closes once it is sent", async () => {
+    const { s, conv } = await amazonCase("enabled");
+    await requestRedraft(h!.ctx, s.agent, conv.id, "wrap_up");
+    await drainJobs(h!.ctx);
+    const draft = (await currentDraft(h!, s, conv.id))!;
+    assert.equal((draft as unknown as { decision: string }).decision, "wrap_up");
+    assert.match(draft.body, /vielen Dank/i);
+    assert.doesNotMatch(draft.body, /Bestellnummer/, "no question back");
+    const status = async () => (await one<{ status: string }>(h!.ctx.db, "SELECT status FROM conversations WHERE id = $1", [conv.id]))!.status;
+    assert.notEqual(await status(), "closed", "still open until the reply is sent");
+    const outboxId = await sendDraft(h!.ctx, s.agent, draft.id, { expectedVersion: draft.version, acknowledgeWarnings: true });
+    assert.equal(await dispatchOutbox(h!.ctx, s.workspaceId, outboxId), "provider_accepted");
+    assert.equal(await status(), "closed");
+    // Answered now: no second closing reply.
+    await rejectsWith(requestRedraft(h!.ctx, s.agent, conv.id, "wrap_up"), "NOTHING_OPEN");
+  });
+
+  it("any other reply still waits for the customer", async () => {
+    const { s, conv, draft } = await amazonCase("enabled");
+    const outboxId = await sendDraft(h!.ctx, s.agent, draft.id, { expectedVersion: draft.version, acknowledgeWarnings: true });
+    await dispatchOutbox(h!.ctx, s.workspaceId, outboxId);
+    assert.equal((await one<{ status: string }>(h!.ctx.db, "SELECT status FROM conversations WHERE id = $1", [conv.id]))!.status, "waiting");
   });
 });

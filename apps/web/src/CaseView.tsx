@@ -286,13 +286,9 @@ export function CaseView({ workspaceId, caseId, role, onChanged, onOpenCase }: {
                   <button key={st.value} className={`status-${st.value}${c.status === st.value ? " active" : ""}`} aria-pressed={c.status === st.value}
                     onClick={() => {
                       if (c.status === st.value) return;
-                      // Support cases ask for the outcome first; Amazon's "Fall lösen" opens on that confirm click.
+                      // Support cases ask for the outcome first (and offer a closing reply to an open question).
                       if (st.value === "closed" && c.category === "support") { setClosing(true); return; }
-                      const at = st.value === "closed" ? data.resolveAt ?? null : null;
-                      // Amazon has no interface to close a buyer message: open its own "Fall lösen" page
-                      // in the same click (popup blockers allow that), the person confirms there.
-                      if (at?.state === "open") window.open(at.url, "_blank", "noopener,noreferrer");
-                      void act(() => api("POST", `${base}/cases/${caseId}/status`, { status: st.value }), at ? RESOLVE_NOTICE[at.state] : undefined);
+                      void act(() => api("POST", `${base}/cases/${caseId}/status`, { status: st.value }));
                     }}>
                     <i aria-hidden="true" />{st.label}
                   </button>
@@ -326,15 +322,18 @@ export function CaseView({ workspaceId, caseId, role, onChanged, onOpenCase }: {
       )}
       {(data.forwards ?? []).filter((f) => f.message_id === null).map((f) => <ForwardLog key={f.id} forward={f} canEdit={canEdit} onResolve={resolveForward} />)}
       {closing && canEdit && (
-        <CloseCase key={c.outcome ?? "none"} data={data} onCancel={() => setClosing(false)}
-          onClose={async (outcome, note, amount) => {
+        <CloseCase key={c.outcome ?? "none"} data={data} openQuestion={data.resolveAt?.state === "open"} hasDraft={data.drafts.length > 0} onCancel={() => setClosing(false)}
+          onClose={async (outcome, note, amount, wrapUp) => {
             setClosing(false);
-            const at = data.resolveAt ?? null;
-            if (at?.state === "open") window.open(at.url, "_blank", "noopener,noreferrer");
+            const refund = outcome === "refund" || outcome === "partial_refund";
             await act(async () => {
               if (outcome !== undefined) await api("POST", `${base}/cases/${caseId}/outcome`, { outcome, note, ...(amount !== undefined ? { amount } : {}) });
-              await api("POST", `${base}/cases/${caseId}/status`, { status: "closed" });
-            }, [outcome === "refund" || outcome === "partial_refund" ? "Erledigt. Die Erstattung steht auf der Erstattungsliste." : "Erledigt.", at ? RESOLVE_NOTICE[at.state].replace(/^Erledigt\. /, "") : ""].filter(Boolean).join(" "));
+              // An open question gets a closing reply first; the case is closed when it is sent.
+              if (wrapUp) await api("POST", `${base}/cases/${caseId}/redraft`, { decision: "wrap_up" });
+              else await api("POST", `${base}/cases/${caseId}/status`, { status: "closed" });
+            }, wrapUp
+              ? `Die Abschluss-Antwort mit Dank wird geschrieben und erscheint unten im Antwortfeld. Bitte lesen und senden, danach ist der Fall erledigt.${refund ? " Die Erstattung steht auf der Erstattungsliste." : ""}`
+              : [refund ? "Erledigt. Die Erstattung steht auf der Erstattungsliste." : "Erledigt.", data.resolveAt ? RESOLVE_NOTICE[data.resolveAt.state] : ""].filter(Boolean).join(" "));
           }} />
       )}
       {error && <p className="notice bad">{error}</p>}
@@ -921,7 +920,7 @@ function RefundPill({ data }: { data: CaseData }) {
 const CLOSE_OUTCOMES = ["refund", "partial_refund", "replacement", "return", "none", "other"] as const;
 
 /** Asked when a case is set to "Erledigt": what was done, and for a refund the amount. */
-function CloseCase({ data, onClose, onCancel }: { data: CaseData; onClose: (outcome: string | undefined, note: string, amount?: string | null) => void; onCancel: () => void }) {
+function CloseCase({ data, openQuestion, hasDraft, onClose, onCancel }: { data: CaseData; openQuestion: boolean; hasDraft: boolean; onClose: (outcome: string | undefined, note: string, amount: string | null | undefined, wrapUp: boolean) => void; onCancel: () => void }) {
   const c = data.conversation;
   const [outcome, setOutcome] = useState(c.outcome ?? "");
   const [note, setNote] = useState(c.outcome_note ?? "");
@@ -929,7 +928,7 @@ function CloseCase({ data, onClose, onCancel }: { data: CaseData; onClose: (outc
   const isRefund = outcome === "refund" || outcome === "partial_refund";
   const full = fullAmount(data);
   return (
-    <form className="card close-case" onSubmit={(e) => { e.preventDefault(); onClose(outcome || undefined, note, isRefund ? amount.trim() || null : undefined); }}>
+    <form className="card close-case" onSubmit={(e) => { e.preventDefault(); onClose(outcome || undefined, note, isRefund ? amount.trim() || null : undefined, openQuestion); }}>
       <h3>Fall erledigen</h3>
       <p className="small muted">Was wurde gemacht? Bei einer Erstattung kommt der Fall mit Betrag auf die Erstattungsliste, dort wird abgehakt, wenn die Gutschrift in weclapp angelegt ist.</p>
       <div className="row wrap" role="radiogroup" aria-label="Was wurde gemacht?">
@@ -946,9 +945,13 @@ function CloseCase({ data, onClose, onCancel }: { data: CaseData; onClose: (outc
       {outcome && (
         <label className="field close-case-note"><span>{isRefund ? "Vermerk" : "Vermerk (optional)"}</span><textarea rows={3} placeholder={isRefund ? "z. B. 25 % für fehlende Packung, keine Retoure" : "z. B. Ersatz mit DHL verschickt, Kunde informiert"} value={note} onChange={(e) => setNote(e.target.value)} /></label>
       )}
+      {openQuestion && (
+        <p className="small notice">Der Kunde hat auf seine letzte Nachricht noch keine Antwort, bei Amazon bleibt sie bis dahin offen. SupportX schreibt deshalb eine freundliche Abschluss-Antwort, die den Fall kurz zusammenfasst und sich bedankt. Du liest sie und sendest sie, danach ist der Fall erledigt.{hasDraft ? " Der Entwurf im Antwortfeld wird dabei ersetzt." : ""}</p>
+      )}
       <div className="row wrap actions">
-        <button className="primary" type="submit">{isRefund ? "Erledigt, auf die Erstattungsliste" : "Erledigt"}</button>
-        <button type="button" className="link" onClick={() => onClose(undefined, "")}>Ohne Angabe erledigen</button>
+        <button className="primary" type="submit">{openQuestion ? "Abschluss-Antwort schreiben" : isRefund ? "Erledigt, auf die Erstattungsliste" : "Erledigt"}</button>
+        {openQuestion && <button type="button" className="link" onClick={() => onClose(outcome || undefined, note, isRefund ? amount.trim() || null : undefined, false)}>Ohne Antwort erledigen</button>}
+        <button type="button" className="link" onClick={() => onClose(undefined, "", undefined, false)}>Ohne Angabe erledigen</button>
         <button type="button" className="link" onClick={onCancel}>Abbrechen</button>
       </div>
     </form>
@@ -1258,7 +1261,7 @@ type DraftJob =
   | { state: "failed"; decision: string | null; error: string; at: string }
   | { state: "skipped"; decision: string | null; at: string };
 
-const DECISION_LABEL: Record<string, string> = { customer_right: "Kunde hat recht", customer_wrong: "Kunde hat nicht recht", ask_customer: "Erst nachfragen", custom: "Individuell", invoice: "Rechnung senden", refund: "Bestellung erstatten" };
+const DECISION_LABEL: Record<string, string> = { customer_right: "Kunde hat recht", customer_wrong: "Kunde hat nicht recht", ask_customer: "Erst nachfragen", wrap_up: "Abschluss mit Dank", custom: "Individuell", invoice: "Rechnung senden", refund: "Bestellung erstatten" };
 const WRITER_NOTE: Record<string, string> = {
   own_key: "Die Antwort schreibt Claude über euren Schlüssel. Jeder Klick kostet Claude-Guthaben.",
   installation: "Die Antwort schreibt Claude. Jeder Klick kostet Claude-Guthaben.",
@@ -1298,7 +1301,7 @@ function Decision({ current, hasDraft, writer, pendingOrder, invoices, orderUniq
     <div className="decision">
       <p className="small"><strong>{hasDraft ? "Andere Entscheidung? Dann wird die Antwort neu geschrieben." : "Erst entscheiden, dann wird die Antwort geschrieben."}</strong>{pendingOrder ? " Die Bestellung wird noch gesucht." : ""}</p>
       <div className="row wrap">
-        {Object.entries(DECISION_LABEL).filter(([key]) => key !== "custom" && key !== "invoice" && key !== "refund").map(([key, label]) => (
+        {Object.entries(DECISION_LABEL).filter(([key]) => key !== "custom" && key !== "invoice" && key !== "refund" && key !== "wrap_up").map(([key, label]) => (
           <button key={key} className={current === key ? "primary" : key === "customer_right" && !hasDraft ? "primary" : ""} disabled={writing} aria-busy={asking === key || (draftJob?.state === "writing" && draftJob.decision === key)} onClick={() => void decide(key)}>
             {(asking === key || (asking === null && draftJob?.state === "writing" && draftJob.decision === key)) && <span className="spinner" aria-hidden="true" />}{label}
           </button>
@@ -1392,7 +1395,7 @@ function DraftEditor(props: {
     <div className="draft">
       <div className="row wrap small">
         {draft.risks.map((r) => <span key={r} className="pill warn">Achtung: {RISK_LABEL[r] ?? r}</span>)}
-        <span className="muted">{draft.decision ? `${DECISION_LABEL[draft.decision] ?? draft.decision}, ` : ""}Entwurf {draft.generated_by === "rules" ? "aus Vorlage" : draft.generated_by === "snippet" ? "aus Textbaustein" : draft.generated_by === "person" ? "nach deiner Vorgabe" : "von der KI"}{draft.status === "edited" ? ", bearbeitet" : ""}, {fmtDate(draft.updated_at)}</span>
+        <span className="muted">{draft.decision ? `${DECISION_LABEL[draft.decision] ?? draft.decision}, ` : ""}Entwurf {draft.generated_by === "rules" ? "aus Vorlage" : draft.generated_by === "snippet" ? "aus Textbaustein" : draft.generated_by === "person" ? "nach deiner Vorgabe" : "von der KI"}{draft.status === "edited" ? ", bearbeitet" : ""}, {fmtDate(draft.updated_at)}{draft.decision === "wrap_up" ? ". Nach dem Senden ist der Fall erledigt." : ""}</span>
       </div>
       <textarea ref={area} value={body} onChange={(e) => setBody(e.target.value)} rows={10} readOnly={!canEdit} />
       {canEdit && props.snippets.length > 0 && (
@@ -1738,19 +1741,12 @@ function SubjectRuleEditor({ subject, target, base, onSave, onCancel }: {
 }
 
 const RESOLVE_NOTICE: Record<MarketplaceResolve["state"], string> = {
-  open: "Erledigt. Amazon ist in einem neuen Tab geöffnet: dort „Fall lösen“ bestätigen, sonst bleibt die Nachricht bei Amazon offen.",
-  answered: "Erledigt. Bei Amazon ist die Nachricht durch eure Antwort über Amazon beantwortet.",
-  no_link: "Erledigt. In der Amazon-Mail fehlt der Link zur Nachricht: bei Bedarf in Seller Central unter Käufer-Verkäufer-Nachrichten lösen.",
+  open: "Bei Amazon bleibt die letzte Nachricht des Kunden ohne Antwort offen.",
+  answered: "Bei Amazon ist die Nachricht durch eure Antwort beantwortet.",
 };
 
-/** What "Erledigt" means at the marketplace. Amazon offers no interface for it, so no claim it is closed there. */
+/** What "Erledigt" means at the marketplace. Amazon offers no interface for it: closed only in SupportX. */
 function ResolveAtMarketplace({ at }: { at: MarketplaceResolve }) {
   if (at.state === "answered") return <p className="small muted resolve-at">Amazon: durch eure Antwort beantwortet.</p>;
-  if (at.state === "no_link") return <p className="small muted resolve-at">Amazon: kein Link in der Mail, bei Bedarf in Seller Central lösen.</p>;
-  return (
-    <p className="small resolve-at">
-      Amazon: falls noch nicht geschehen, <a href={at.url} target="_blank" rel="noopener noreferrer">bei Amazon „{at.label}“ ↗</a>.
-      <span className="muted"> Amazon hat dafür keine Schnittstelle, die Bestätigung geht nur dort.</span>
-    </p>
-  );
+  return <p className="small muted resolve-at">Nur in SupportX erledigt. Bei Amazon ist die letzte Nachricht des Kunden noch ohne Antwort.</p>;
 }

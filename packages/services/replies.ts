@@ -80,7 +80,7 @@ function orderStatusForAi(status: string): ProposalInput["orderStatus"] {
  * the conversation (no internal notes) and the closed list of ERP facts; its
  * output is schema-validated and claim-checked on the server.
  */
-export const DECISIONS: ReadonlyArray<ReplyDecision> = ["customer_right", "customer_wrong", "ask_customer"];
+export const DECISIONS: ReadonlyArray<ReplyDecision> = ["customer_right", "customer_wrong", "ask_customer", "wrap_up"];
 
 /** Plausibility hints for the latest customer message against the linked order. */
 export function titleHintsFor(order: OrderRecord | null, latestCustomerText: string): string[] {
@@ -220,7 +220,18 @@ export async function discardDraft(ctx: AppContext, actor: Actor, draftId: strin
 export async function requestRedraft(ctx: AppContext, actor: Actor, conversationId: string, decision: ReplyDecision): Promise<void> {
   requireRole(actor, ["owner", "agent"]);
   if (!DECISIONS.includes(decision)) throw new ServiceError(400, "INVALID", "Bitte zuerst entscheiden, ob der Kunde recht hat.");
-  await loadConversation(ctx.db, actor.workspaceId, conversationId);
+  const conv = await loadConversation(ctx.db, actor.workspaceId, conversationId);
+  // A closing reply only makes sense while the customer's last message is still unanswered
+  // (no reply seen after it and none on its way).
+  if (decision === "wrap_up") {
+    const open = conv.latest_inbound_message_id && await one<{ open: boolean }>(
+      ctx.db,
+      `SELECT NOT EXISTS (SELECT 1 FROM messages o, messages m WHERE m.workspace_id = $1 AND m.id = $3 AND o.workspace_id = $1 AND o.conversation_id = $2 AND o.direction = 'outbound' AND o.received_at > m.received_at)
+          AND NOT EXISTS (SELECT 1 FROM outbox x WHERE x.workspace_id = $1 AND x.idempotency_key = $4 AND x.state NOT IN ('failed','suppressed')) AS open`,
+      [actor.workspaceId, conversationId, conv.latest_inbound_message_id, idempotencyKey(conv.id, conv.latest_inbound_message_id)],
+    );
+    if (!open || !open.open) throw new ServiceError(409, "NOTHING_OPEN", "Auf die letzte Kundennachricht wurde schon geantwortet. Der Fall kann ohne Antwort erledigt werden.");
+  }
   await enqueue(ctx.db, { workspaceId: actor.workspaceId, type: "case.draft", payload: { conversationId, decision }, dedupeKey: `case.draft:${conversationId}:${decision}` });
   await audit(ctx.db, actor, "draft.requested", "conversation", conversationId, { decision });
 }
@@ -653,7 +664,11 @@ export async function dispatchOutbox(ctx: AppContext, workspaceId: string, outbo
     if (outcome.state === "provider_accepted") {
       await tx.query("UPDATE outbox SET state = 'provider_accepted', external_message_id = $3, last_error = NULL, updated_at = now() WHERE workspace_id = $1 AND id = $2 AND state = 'dispatching'", [workspaceId, outboxId, outcome.externalMessageId ?? null]);
       await tx.query("UPDATE drafts SET status = 'sent', updated_at = now() WHERE workspace_id = $1 AND id = $2", [workspaceId, reserved.row.draft_id]);
-      await tx.query("UPDATE conversations SET status = 'waiting', updated_at = now() WHERE workspace_id = $1 AND id = $2", [workspaceId, reserved.row.conversation_id]);
+      // A closing reply ("Erledigt" with an open question) closes the case; any other reply waits for the customer.
+      await tx.query(
+        "UPDATE conversations SET status = CASE WHEN EXISTS (SELECT 1 FROM drafts d WHERE d.workspace_id = $1 AND d.id = $3 AND d.decision = 'wrap_up') THEN 'closed' ELSE 'waiting' END, snooze_until = NULL, updated_at = now() WHERE workspace_id = $1 AND id = $2",
+        [workspaceId, reserved.row.conversation_id, reserved.row.draft_id],
+      );
       await enqueue(tx, { workspaceId, type: "outbox.reconcile", payload: { outboxId }, dedupeKey: `outbox.reconcile:${outboxId}`, delayMs: 60_000, maxAttempts: 3 });
       await audit(tx, actor, "reply.provider_accepted", "outbox", outboxId);
       return "provider_accepted";

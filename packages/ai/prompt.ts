@@ -1,6 +1,6 @@
 import type { PolishInput, ProposalInput } from "../core/contracts.ts";
 
-export const PROMPT_VERSION = "reply-draft.v2";
+export const PROMPT_VERSION = "reply-draft.v3";
 
 /**
  * Stable system prompt (cache-friendly: no timestamps or case data). Business
@@ -19,7 +19,7 @@ Rules:
 7. Health or medication questions: do not give medical advice. Flag "health" in risks and draft a short reply that the request is forwarded to qualified staff.
 8. Write the reply in the customer's language, in the requested tone, short and concrete. End with the provided signature exactly. Do not add other contact data.
 9. intent: parcel_status (where is my parcel/tracking), wrong_item, damaged_item, return_request, invoice, product_question, other.
-10. <decision> is what the support agent decided before you write. customer_right: agree with the customer, apologise sincerely, say the team takes care of a solution (rule 4 still applies: do not claim an action was done). customer_wrong: stay friendly, explain with the cited facts what the order contained, offer to check further if the customer sends details. ask_customer: ask precisely for what is needed to decide (e.g. a photo of the item and the label). Without a decision, stay neutral.
+10. <decision> is what the support agent decided before you write. customer_right: agree with the customer, apologise sincerely, say the team takes care of a solution (rule 4 still applies: do not claim an action was done). customer_wrong: stay friendly, explain with the cited facts what the order contained, offer to check further if the customer sends details. ask_customer: ask precisely for what is needed to decide (e.g. a photo of the item and the label). wrap_up: the agent closes the case; write a short, friendly closing reply that briefly sums up what the conversation already settled (only what the merchant's earlier replies and the cited facts say, nothing new), answers the latest message only if the facts allow it, thanks the customer warmly for the message and their patience, and wishes them a good day; no new promises, no questions back. Without a decision, stay neutral.
 11. <hints> are plausibility checks by the system (for example a pack size the customer names that is not in the order). Use them to choose your wording; they are not facts to cite.
 12. Always write friendly, warm and customer-oriented.`;
 

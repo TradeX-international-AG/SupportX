@@ -30,6 +30,10 @@ export class RulesProvider implements AiProvider {
       lines.push("vielen Dank für Ihre Nachricht. Ihre Frage geben wir an unser fachlich qualifiziertes Team weiter, das sich bei Ihnen meldet.");
       lines.push("Bitte wenden Sie sich bei gesundheitlichen Beschwerden direkt an Ihre Ärztin, Ihren Arzt oder Ihre Apotheke.");
       actions.push("escalate");
+    } else if (input.decision === "wrap_up") {
+      lines.push("vielen Dank für Ihre Nachricht und Ihre Geduld.");
+      lines.push("Wir hoffen, dass wir Ihr Anliegen damit zu Ihrer Zufriedenheit klären konnten. Sollte doch noch etwas offen sein, antworten Sie uns gern auf diese Nachricht.");
+      lines.push("Vielen Dank, dass Sie bei uns eingekauft haben, und einen schönen Tag!");
     } else if (!unique) {
       lines.push("vielen Dank für Ihre Nachricht.");
       lines.push(

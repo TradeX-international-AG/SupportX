@@ -258,7 +258,7 @@ export async function getCase(ctx: AppContext, actor: Actor, conversationId: str
   const [listingActions, amazonListings, marketplaceRefunds, creditNotes, creditNotesEnabled] = await Promise.all([listCaseListingActions(ctx.db, ws, conversationId), caseAmazonListingAccess(ctx.db, ws), listCaseMarketplaceRefunds(ctx.db, ws, conversationId), listCaseCreditNotes(ctx.db, ws, conversationId), caseCreditNoteAccess(ctx.db, ws)]);
   const refundList = await caseRefundStatus(ctx, ws, conversationId);
   const { refund, returnCheck: returnCheckResult } = await refundDueFor(ctx, ws, conversationId, conversation as { outcome: string | null; subject: string | null }, orderLink as { status: string; external_order_id: string | null; snapshot: OrderRecord | null } | null);
-  // What "Erledigt" still needs at the marketplace (Amazon: answered via relay, or its own "Fall lösen" link).
+  // Is the buyer's last message still unanswered at the marketplace (Amazon: answered only via the relay)?
   const resolveAt = marketplaceResolve(
     (conversation as { source_platform: string }).source_platform,
     [...(messages as Array<{ direction: string; kind: string; body_text: string; received_at: Date }>),
