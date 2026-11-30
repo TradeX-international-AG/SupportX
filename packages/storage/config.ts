@@ -42,6 +42,12 @@ const schema = z.object({
   // Redirect URI as registered in the app, when it is a forwarding address that sends the
   // browser on to ${PUBLIC_BASE_URL}/oauth/amazon/callback (query kept). Default: that callback.
   AMAZON_SP_REDIRECT_URI: z.string().url().startsWith("https://").optional(),
+  // Optional relay of the app's operator, when one app serves several installations (Amazon
+  // allows one login URI per app): the consent starts at AMAZON_SP_RELAY_START_URL with this
+  // installation's name, the relay remembers it and sends Amazon's login step and redirect
+  // back here. Both or neither.
+  AMAZON_SP_RELAY_START_URL: z.string().url().startsWith("https://").optional(),
+  AMAZON_SP_RELAY_INSTANCE: z.string().regex(/^[a-z0-9-]{1,40}$/, "nur a-z, 0-9 und -").optional(),
 });
 
 export type AppConfig = z.infer<typeof schema>;
@@ -57,6 +63,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const ebay = [config.EBAY_CLIENT_ID, config.EBAY_CLIENT_SECRET, config.EBAY_RU_NAME].filter(Boolean).length;
   if (ebay !== 0 && ebay !== 3) throw new Error("eBay-Zugang der Installation unvollständig: EBAY_CLIENT_ID, EBAY_CLIENT_SECRET und EBAY_RU_NAME gehören zusammen.");
   const amazon = [config.AMAZON_SP_APP_ID, config.AMAZON_SP_CLIENT_ID, config.AMAZON_SP_CLIENT_SECRET].filter(Boolean).length;
+  if (!!config.AMAZON_SP_RELAY_START_URL !== !!config.AMAZON_SP_RELAY_INSTANCE) throw new Error("AMAZON_SP_RELAY_START_URL und AMAZON_SP_RELAY_INSTANCE gehören zusammen.");
   if (amazon !== 0 && amazon !== 3) throw new Error("Amazon-Zugang der Installation unvollständig: AMAZON_SP_APP_ID, AMAZON_SP_CLIENT_ID und AMAZON_SP_CLIENT_SECRET gehören zusammen.");
   if (config.AI_PROVIDER === "claude" && !config.ANTHROPIC_API_KEY) {
     throw new Error("AI_PROVIDER=claude benötigt ANTHROPIC_API_KEY.");

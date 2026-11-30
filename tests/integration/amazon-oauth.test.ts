@@ -119,6 +119,19 @@ describe("Bei Amazon anmelden (App der Installation)", () => {
     assert.equal(seen[0]!.get("redirect_uri"), forward);
   });
 
+  it("starts at the operator's relay with this installation's name when one is configured", async () => {
+    h = await createHarness();
+    const s = await seedWorkspace(h);
+    Object.assign(h.ctx.config as unknown as Record<string, unknown>, OPERATOR, { AMAZON_SP_RELAY_START_URL: "https://support.example.com/amazon/start", AMAZON_SP_RELAY_INSTANCE: "kunde-a" });
+    const start = new URL(await startAmazonConsent(h.ctx, s.owner, { region: "eu", marketplaceIds: [DE] }));
+    assert.equal(`${start.origin}${start.pathname}`, "https://support.example.com/amazon/start");
+    assert.equal(start.searchParams.get("instance"), "kunde-a");
+    const consent = new URL(start.searchParams.get("consent")!);
+    assert.equal(consent.origin, "https://sellercentral-europe.amazon.com");
+    assert.equal(consent.searchParams.get("application_id"), OPERATOR.AMAZON_SP_APP_ID);
+    assert.ok(consent.searchParams.get("state"));
+  });
+
   it("refuses an expired consent and a rejected code without storing anything", async () => {
     h = await createHarness();
     const s = await seedWorkspace(h);

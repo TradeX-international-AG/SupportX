@@ -73,7 +73,12 @@ export async function startAmazonConsent(ctx: AppContext, actor: Actor, input: {
   url.searchParams.set("application_id", app.appId);
   url.searchParams.set("state", state);
   if (app.draft) url.searchParams.set("version", "beta");
-  return url.toString();
+  if (!ctx.config.AMAZON_SP_RELAY_START_URL || !ctx.config.AMAZON_SP_RELAY_INSTANCE) return url.toString();
+  // Via the operator's relay: it notes this installation and forwards to the consent link.
+  const relay = new URL(ctx.config.AMAZON_SP_RELAY_START_URL);
+  relay.searchParams.set("instance", ctx.config.AMAZON_SP_RELAY_INSTANCE);
+  relay.searchParams.set("consent", url.toString());
+  return relay.toString();
 }
 
 /**
