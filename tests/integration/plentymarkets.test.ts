@@ -36,6 +36,21 @@ function addOrders(f: FakePlenty) {
     tags: [{ tagId: 9, tag: { tagName: "Prime" } }],
     packageNumbers: ["00340434161094042557"],
   });
+  // Return and credit note of 1042: own orders with the same marketplace number (ASEIO sees this on live systems).
+  f.orders.set("1050", {
+    id: 1050, typeId: 3, statusId: 9.1, referrerId: 4.01, createdAt: "2026-11-25T08:00:00+01:00", updatedAt: "2026-11-26T09:00:00+01:00",
+    properties: [{ typeId: 7, value: "302-1234567-7654321" }],
+    orderReferences: [{ orderId: 1050, originOrderId: 1042, referenceOrderId: 1042, referenceType: "parent" }],
+    orderItems: [{ id: 11, typeId: 1, itemVariationId: 2001, quantity: 1, orderItemName: "Bio-Tee 100 g", references: [{ orderItemId: 11, referenceOrderItemId: 1, referenceType: "parent" }] }],
+  });
+  f.orders.set("1051", {
+    id: 1051, typeId: 4, statusId: 11, referrerId: 4.01, createdAt: "2026-11-27T08:00:00+01:00",
+    amounts: [{ isSystemCurrency: true, currency: "EUR", invoiceTotal: 12.9 }],
+    properties: [{ typeId: 7, value: "302-1234567-7654321" }],
+    orderReferences: [{ orderId: 1051, originOrderId: 1042, referenceOrderId: 1050, referenceType: "parent" }],
+    orderItems: [],
+    documents: [{ id: 95, type: "credit_note", numberWithPrefix: "GS-2026-0042", displayDate: "2026-11-27T09:00:00+01:00" }],
+  });
   f.orders.set("1043", { id: 1043, typeId: 1, statusId: 5.1, referrerId: 0, amounts: [], properties: [], orderItems: [], packageNumbers: [] });
 }
 
@@ -92,8 +107,11 @@ describe("plentymarkets as order system", () => {
     assert.equal(o.shippingGrossAmount, 4.9);
     assert.equal(o.grossAmount, 34.8);
     assert.deepEqual(o.shipments[0].parcels.map((p: any) => p.trackingId), ["00340434161094042557"]);
-    assert.deepEqual(o.invoices.map((i: any) => [i.invoiceNumber, i.type]), [["RE-2026-0815", "STANDARD_INVOICE"]], "delivery notes are no invoices");
+    assert.deepEqual(o.invoices.slice(0, 1).map((i: any) => [i.invoiceNumber, i.type]), [["RE-2026-0815", "STANDARD_INVOICE"]], "delivery notes are no invoices");
+    assert.equal(o.invoices.length, 2);
     assert.deepEqual(o.tags, ["9", "Prime"]);
+    assert.deepEqual(o.returns.map((r: any) => [r.returnNumber, r.erpStatus, r.items[0].orderLineId, r.items[0].quantity]), [["1050", "plenty:[9.1] Retoure", "1", 1]], "the return order is attached, not a second hit");
+    assert.deepEqual(o.invoices.slice(1).map((i: any) => [i.invoiceNumber, i.type, i.grossAmount]), [["GS-2026-0042", "CREDIT_NOTE", 12.9]]);
     assert.equal(fake.requests.some((r) => !r.startsWith("GET") && !r.startsWith("POST /rest/login")), false, "only reads");
     assert.equal(fake.logins, 1, "the token is reused");
 
@@ -105,6 +123,14 @@ describe("plentymarkets as order system", () => {
     assert.equal(two?.snapshot.status, "[5.1] Wartet auf Lager");
     assert.deepEqual(two?.snapshot.shipments, []);
     assert.equal(await linkOrderManually(h.ctx, s.agent, conv2, { reference: "999-0000000-0000000" }), "missing");
+
+    // The number of a return order leads to its sales order.
+    fake.refuseRelations = false;
+    const conv3 = await caseWith(s, "Retoure 1050");
+    assert.equal(await linkOrderManually(h.ctx, s.agent, conv3, { reference: "1050" }), "unique");
+    const three = await one<{ external_order_id: string; matched_by: string }>(h.ctx.db, "SELECT external_order_id, matched_by FROM order_links WHERE conversation_id = $1 AND is_current", [conv3]);
+    assert.equal(three?.external_order_id, "1042");
+    assert.match(three?.matched_by ?? "", /Retoure 1050/);
   });
 
   it("checks the external number on the record when plenty ignores the filter, and reports a refused login", async () => {

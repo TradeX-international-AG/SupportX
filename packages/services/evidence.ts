@@ -2,7 +2,7 @@ import { PLATFORM_NAMES } from "../core/marketplaces.ts";
 import { OWN_COPY_REASON, ownCopyText } from "../core/category.ts";
 import type { OrderRecord } from "../core/contracts.ts";
 import { customerText } from "../core/customer-text.ts";
-import { RETURN_STATUS_DE, returnSummary } from "../core/returns.ts";
+import { returnStatusText, returnSummary } from "../core/returns.ts";
 import { formatMoney, returnCheck } from "../core/return-check.ts";
 import { renderPdf, type PdfBlock } from "../core/simple-pdf.ts";
 import { trackingHref } from "../core/tracking.ts";
@@ -87,7 +87,7 @@ export async function evidencePdf(ctx: AppContext, actor: Actor, conversationId:
     b.push({ kind: "heading", text: "Retoure" });
     b.push({ kind: "text", text: `${rs.label}. ${rs.advice}` });
     for (const r of rs.returns) {
-      b.push({ kind: "text", text: `Retoure ${r.returnNumber ?? r.id}${r.erpStatus ? ` · ${RETURN_STATUS_DE[r.erpStatus] ?? r.erpStatus}` : ""}${r.erpStatusAt ? ` (${when(r.erpStatusAt)})` : ""}` });
+      b.push({ kind: "text", text: `Retoure ${r.returnNumber ?? r.id}${r.erpStatus ? ` · ${returnStatusText(r.erpStatus)}` : ""}${r.erpStatusAt ? ` (${when(r.erpStatusAt)})` : ""}` });
       if (r.items.length) kv("  Inhalt", r.items.map((i) => `${i.quantity} × ${i.title ?? "Position"}${i.reason ? ` (Grund: ${i.reason})` : ""}`).join(", "));
     }
     const check = returnCheck(order);

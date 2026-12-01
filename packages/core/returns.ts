@@ -16,6 +16,8 @@ export interface ReturnFact {
 
 /** The parts of an order snapshot this module reads (structural, so the browser bundle needs no server types). */
 export interface ReturnOrderInput {
+  /** Order system the snapshot comes from (texts name it); weclapp when absent. */
+  provider?: string;
   lines: ReadonlyArray<{ returnedQuantity?: number }>;
   shipments: ReadonlyArray<{ returnLabels?: number }>;
   invoices: ReadonlyArray<CreditNoteInput>;
@@ -70,6 +72,12 @@ export const RETURN_STATUS_DE: Readonly<Record<string, string>> = {
   INCOMING_CANCELLED: "storniert",
 };
 
+/** German text of a return status: weclapp codes translated, plentymarkets status shown as read. */
+export function returnStatusText(status: string): string {
+  if (status.startsWith(PLENTY_RETURN_STATUS_PREFIX)) return status.slice(PLENTY_RETURN_STATUS_PREFIX.length) || "ohne Status";
+  return RETURN_STATUS_DE[status] ?? status;
+}
+
 const RECEIVED = new Set(["INCOMING_MOVED_INTO_STORE"]);
 
 function day(iso: string | undefined): string {
@@ -83,7 +91,14 @@ export function receivedAt(ret: ReturnFact): string | undefined {
   return [...ret.statusHistory].reverse().find((h) => RECEIVED.has(h.status))?.at ?? (ret.erpStatus && RECEIVED.has(ret.erpStatus) ? ret.erpStatusAt : undefined);
 }
 
+/**
+ * plentymarkets returns are orders of type 3 whose status is merchant-defined
+ * inside the return range, so SupportX cannot tell from it whether goods arrived.
+ */
+export const PLENTY_RETURN_STATUS_PREFIX = "plenty:";
+
 export function returnSummary(order: ReturnOrderInput): ReturnSummary {
+  const erp = order.provider === "plentymarkets" ? "plentymarkets" : "weclapp";
   const creditNotes = order.invoices.filter((i) => i.type === "CREDIT_NOTE");
   const returnedQuantity = order.lines.reduce((sum, l) => sum + (l.returnedQuantity ?? 0), 0);
   const returnLabels = order.shipments.reduce((sum, s) => sum + (s.returnLabels ?? 0), 0);
@@ -101,8 +116,19 @@ export function returnSummary(order: ReturnOrderInput): ReturnSummary {
       ...base,
       state: "received",
       label: at ? `Ware zurück (${day(at)})` : "Ware zurück",
-      advice: `Die Retoure ist in weclapp als eingegangen gebucht. Aus Sicht der Ware kann erstattet werden.${credit}`,
+      advice: `Die Retoure ist in ${erp} als eingegangen gebucht. Aus Sicht der Ware kann erstattet werden.${credit}`,
       tone: creditNotes.length ? "warn" : "good",
+    };
+  }
+  const plenty = active.filter((r) => r.erpStatus?.startsWith(PLENTY_RETURN_STATUS_PREFIX));
+  if (plenty.length > 0 && received.length === 0) {
+    const states = plenty.map((r) => `${r.returnNumber ?? r.id} (${r.erpStatus!.slice(PLENTY_RETURN_STATUS_PREFIX.length) || "ohne Status"})`).join(", ");
+    return {
+      ...base,
+      state: "announced",
+      label: "Retoure angelegt",
+      advice: `In plentymarkets gibt es die Retoure ${states}. Ob die Ware schon eingegangen ist, zeigt nur der Retourenstatus in plentymarkets; SupportX deutet eigene Status nicht. Vor dem Erstatten dort prüfen.${credit}`,
+      tone: "warn",
     };
   }
   if (active.length > 0) {
@@ -110,7 +136,7 @@ export function returnSummary(order: ReturnOrderInput): ReturnSummary {
       ...base,
       state: "announced",
       label: "Retoure angelegt, Ware noch nicht da",
-      advice: `In weclapp ist eine Retoure angelegt, die Ware ist aber noch nicht als eingegangen gebucht. Vor dem Erstatten den Wareneingang abwarten.${credit}`,
+      advice: `In ${erp} ist eine Retoure angelegt, die Ware ist aber noch nicht als eingegangen gebucht. Vor dem Erstatten den Wareneingang abwarten.${credit}`,
       tone: "warn",
     };
   }
@@ -121,16 +147,16 @@ export function returnSummary(order: ReturnOrderInput): ReturnSummary {
     return { ...base, state: "unknown", label: "Retoure nicht geprüft", advice: "Diese Bestellung wurde abgerufen, bevor SupportX Retouren gelesen hat. „Bestellung neu abrufen“ prüft es.", tone: "neutral" };
   }
   if (order.returnsError) {
-    return { ...base, state: "unknown", label: "Retoure nicht prüfbar", advice: `${order.returnsError} Bitte in weclapp nachsehen.${credit}`, tone: "bad" };
+    return { ...base, state: "unknown", label: "Retoure nicht prüfbar", advice: `${order.returnsError} Bitte in ${erp} nachsehen.${credit}`, tone: "bad" };
   }
   if (returns.length > 0) {
-    return { ...base, state: "cancelled", label: "Retoure storniert", advice: `Die Retoure wurde in weclapp storniert, es ist keine Ware zurückgekommen.${credit}`, tone: "neutral" };
+    return { ...base, state: "cancelled", label: "Retoure storniert", advice: `Die Retoure wurde in ${erp} storniert, es ist keine Ware zurückgekommen.${credit}`, tone: "neutral" };
   }
   return {
     ...base,
     state: "none",
     label: "Keine Retoure",
-    advice: `In weclapp ist zu dieser Bestellung keine Retoure angelegt.${returnLabels ? " Es gibt ein Retourenlabel, das allein heißt aber nicht, dass etwas zurückgeschickt wurde." : ""}${credit}`,
+    advice: `In ${erp} ist zu dieser Bestellung keine Retoure angelegt.${returnLabels ? " Es gibt ein Retourenlabel, das allein heißt aber nicht, dass etwas zurückgeschickt wurde." : ""}${credit}`,
     tone: "neutral",
   };
 }

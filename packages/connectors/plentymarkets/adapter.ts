@@ -1,5 +1,6 @@
 import { addressNames, countryAlpha2, splitStreet, type ReturnAddress } from "../../core/return-label.ts";
 import { createHash } from "node:crypto";
+import { PLENTY_RETURN_STATUS_PREFIX, type ReturnFact } from "../../core/returns.ts";
 import type {
   InvoiceFact,
   OrderLineFact,
@@ -48,6 +49,25 @@ export const PLENTY_SEARCH_FIELDS = ["externalOrderId", "orderId"] as const;
 const PROPERTY_EXTERNAL_ORDER_ID = 7;
 /** Order item type 6: shipping costs. */
 const ITEM_TYPE_SHIPPING = 6;
+/**
+ * Order item types that are goods (1 variation, 2 bundle, 3 bundle component,
+ * 9 unassigned variation, 13 set, 14 set component). Coupons (4), gift cards (5),
+ * payment surcharge (7), gift wrap (8), deposit (10), dunning charge (12) and
+ * order properties (15) are no articles and stay out of the lines. Missing type = goods.
+ */
+const GOODS_ITEM_TYPES = new Set([1, 2, 3, 9, 13, 14]);
+/**
+ * Order types (plenty developer guide "Order data"; ASEIO reads 1, 4 and 5 from live
+ * systems): 1 sales order, 3 return, 4 credit note, 5 warranty. Returns and credit
+ * notes are own orders that carry the marketplace number of the sales order and
+ * point to it through `orderReferences` (originOrderId / referenceOrderId).
+ */
+const ORDER_TYPE_SALES = 1;
+const ORDER_TYPE_RETURN = 3;
+const ORDER_TYPE_CREDIT_NOTE = 4;
+const ORDER_TYPE_WARRANTY = 5;
+/** Orders a customer's reference may point to. Returns and credit notes are attached to these instead. */
+const CUSTOMER_ORDER_TYPES = new Set([ORDER_TYPE_SALES, ORDER_TYPE_WARRANTY]);
 const ORDER_RELATIONS = ["relations", "documents", "shippingPackages", "tags"];
 
 /** plenty country ids (system list) → ISO alpha-2, for the EU countries a return label can come from. */
@@ -186,6 +206,81 @@ interface Extras {
   statusName?: string;
   referrerName?: string;
   packageNumbers?: ReadonlyArray<string>;
+  /** Status names by status id, for the returns. */
+  statusNames?: ReadonlyMap<string, string>;
+  /**
+   * Returns (type 3) and credit notes (type 4) of this order. Undefined: not read
+   * (the snapshot says "nicht geprüft"); with childrenError: the search was incomplete.
+   */
+  children?: ReadonlyArray<Json>;
+  childrenError?: string;
+}
+
+/** The order item a component belongs to (item `references`, referenceType bundle/set/parent). */
+function itemReference(item: Json, types: ReadonlyArray<string>): string | undefined {
+  const ref = arr(item.references).find((r) => types.includes(str(r.referenceType) ?? ""));
+  return str(ref?.referenceOrderItemId);
+}
+
+/** Does this return or credit note belong to the order? Exact on `orderReferences`; without them on the marketplace number. */
+export function isChildOf(child: Json, parent: Json): boolean {
+  const type = num(child.typeId);
+  if (type !== ORDER_TYPE_RETURN && type !== ORDER_TYPE_CREDIT_NOTE) return false;
+  if (String(child.id) === String(parent.id)) return false;
+  const parentId = String(parent.id);
+  const refs = arr(child.orderReferences);
+  if (refs.length > 0) return refs.some((r) => str(r.originOrderId) === parentId || str(r.referenceOrderId) === parentId);
+  const own = externalOrderNumber(parent);
+  return !!own && externalOrderNumber(child) === own && num(child.referrerId) === num(parent.referrerId);
+}
+
+/** The sales order a return or credit note was made from (first order of the chain). */
+export function originOrderId(order: Json): string | undefined {
+  const refs = arr(order.orderReferences);
+  return str(refs.find((r) => str(r.originOrderId))?.originOrderId) ?? str(refs.find((r) => str(r.referenceType) === "parent")?.referenceOrderId);
+}
+
+function statusText(statusId: number | undefined, names?: ReadonlyMap<string, string>, given?: string): string | undefined {
+  const name = (statusId !== undefined ? names?.get(String(statusId)) : undefined) ?? given ?? plentyStatusFallback(statusId);
+  return statusId !== undefined ? `[${statusId}] ${name ?? ""}`.trim() : name;
+}
+
+function creditNoteFromOrder(child: Json): InvoiceFact {
+  const doc = arr(child.documents).find((d) => ["credit_note", "reversal_document"].includes(str(d.type) ?? ""));
+  const amount = amountIn(child.amounts, undefined);
+  const gross = num(amount?.invoiceTotal) ?? num(amount?.grossTotal);
+  return {
+    id: `auftrag-${String(child.id)}`,
+    invoiceNumber: str(doc?.numberWithPrefix) ?? str(doc?.number) ?? `Gutschrift-Auftrag ${String(child.id)}`,
+    invoiceDate: str(doc?.displayDate) ?? str(child.createdAt),
+    type: "CREDIT_NOTE",
+    ...(gross !== undefined ? { grossAmount: Math.abs(gross) } : {}),
+  };
+}
+
+function returnFromOrder(child: Json, names?: ReadonlyMap<string, string>): ReturnFact {
+  const statusId = num(child.statusId);
+  const text = statusText(statusId, names, str(child.statusName));
+  const at = str(child.updatedAt) ?? str(child.createdAt);
+  return {
+    id: String(child.id),
+    returnNumber: String(child.id),
+    erpStatus: `${PLENTY_RETURN_STATUS_PREFIX}${text ?? ""}`,
+    ...(at ? { erpStatusAt: at } : {}),
+    ...(str(child.createdAt) ? { createdAt: str(child.createdAt) } : {}),
+    statusHistory: text ? [{ status: `${PLENTY_RETURN_STATUS_PREFIX}${text}`, ...(at ? { at } : {}) }] : [],
+    items: arr(child.orderItems)
+      .filter((it) => { const t = num(it.typeId); return t === undefined || GOODS_ITEM_TYPES.has(t); })
+      .map((it) => {
+        const parentLine = itemReference(it, ["parent"]);
+        return {
+          ...(parentLine ? { orderLineId: parentLine } : {}),
+          ...(str(it.itemVariationId) ? { articleId: str(it.itemVariationId) } : {}),
+          title: str(it.orderItemName) ?? "Position",
+          quantity: Math.abs(num(it.quantity) ?? 0),
+        };
+      }),
+  };
 }
 
 export function mapPlentyOrder(order: Json, retrievedAt: string, extras: Extras = {}): OrderRecord {
@@ -200,10 +295,13 @@ export function mapPlentyOrder(order: Json, retrievedAt: string, extras: Extras 
     const quantity = num(item.quantity) ?? 0;
     const unit = num(amountIn(item.amounts, currency)?.priceGross);
     if (unit !== undefined) anyAmount = true;
-    if (num(item.typeId) === ITEM_TYPE_SHIPPING) {
+    const type = num(item.typeId);
+    if (type === ITEM_TYPE_SHIPPING) {
       shipping += (unit ?? 0) * (quantity || 1);
       return;
     }
+    if (type !== undefined && !GOODS_ITEM_TYPES.has(type)) return;
+    const parent = itemReference(item, ["bundle", "set"]);
     lines.push({
       id: str(item.id) ?? `${id}-${index + 1}`,
       position: index + 1,
@@ -211,12 +309,12 @@ export function mapPlentyOrder(order: Json, retrievedAt: string, extras: Extras 
       ...(str(item.itemVariationId) ? { articleId: str(item.itemVariationId) } : {}),
       quantity,
       ...(unit !== undefined ? { grossAmount: round2(unit * quantity) } : {}),
+      ...(parent ? { parentLineId: parent } : {}),
     });
   });
 
   const statusId = num(order.statusId);
-  const status = extras.statusName ?? str(order.statusName) ?? plentyStatusFallback(statusId);
-  const statusText = statusId !== undefined ? `[${statusId}] ${status ?? ""}`.trim() : status;
+  const orderStatus = statusText(statusId, undefined, extras.statusName ?? str(order.statusName));
   const packages = extras.packageNumbers ?? [];
   const parcels: ParcelFact[] = packages.map((n) => ({ trackingId: n, source: "parcels" as const }));
   const shipments: ShipmentFact[] =
@@ -224,8 +322,8 @@ export function mapPlentyOrder(order: Json, retrievedAt: string, extras: Extras 
       ? [{
           id: `${id}-versand`,
           shipmentNumber: id,
-          erpStatus: statusText,
-          statusHistory: statusText ? [{ status: statusText }] : [],
+          erpStatus: orderStatus,
+          statusHistory: orderStatus ? [{ status: orderStatus }] : [],
           items: lines.map((l) => ({ orderLineId: l.id, title: l.title, quantity: l.quantity })),
           parcels,
         }]
@@ -240,6 +338,11 @@ export function mapPlentyOrder(order: Json, retrievedAt: string, extras: Extras 
       type: str(d.type) === "invoice" || str(d.type) === "invoice_external" ? "STANDARD_INVOICE" : "CREDIT_NOTE",
     }));
 
+  const children = extras.children ?? [];
+  for (const child of children.filter((c) => num(c.typeId) === ORDER_TYPE_CREDIT_NOTE)) invoices.push(creditNoteFromOrder(child));
+  const returns = children.filter((c) => num(c.typeId) === ORDER_TYPE_RETURN).map((c) => returnFromOrder(c, extras.statusNames));
+  const childrenRead = extras.children !== undefined;
+
   const gross = num(orderAmount?.invoiceTotal) ?? num(orderAmount?.grossTotal);
   const external = externalOrderNumber(order);
   return {
@@ -248,7 +351,7 @@ export function mapPlentyOrder(order: Json, retrievedAt: string, extras: Extras 
     orderNumber: id,
     ...(external ? { orderNumberAtCustomer: external } : {}),
     orderDate: str(order.createdAt),
-    status: statusText,
+    status: orderStatus,
     ...(str(order.referrerId) ? { salesChannel: str(order.referrerId) } : {}),
     ...(extras.referrerName ? { salesChannelName: extras.referrerName } : {}),
     ...(str(order.plentyId) ? { ecommerceConnectionId: str(order.plentyId) } : {}),
@@ -257,6 +360,8 @@ export function mapPlentyOrder(order: Json, retrievedAt: string, extras: Extras 
     lines,
     shipments,
     invoices,
+    ...(childrenRead ? { returns } : {}),
+    ...(childrenRead && extras.childrenError ? { returnsError: extras.childrenError } : {}),
     ...(gross !== undefined ? { grossAmount: gross } : {}),
     ...(anyAmount ? { shippingGrossAmount: round2(shipping) } : {}),
     ...(currency ? { currency } : {}),
@@ -384,14 +489,62 @@ export class PlentyOrderProvider implements OrderProvider {
     }
   }
 
+  /**
+   * Returns and credit notes of the order. Searched by the marketplace number (they
+   * carry the one of the sales order), else by the customer contact; every hit is
+   * checked on the record (`orderReferences`), because plenty ignores unknown filters.
+   */
+  async #children(order: Json): Promise<{ children: Json[]; error?: string }> {
+    const external = externalOrderNumber(order);
+    const contact = receiverContactId(order);
+    if (!external && !contact) {
+      return { children: [], error: "Der Auftrag hat weder Marktplatz-Bestellnummer noch Kundenkontakt, darüber sucht SupportX Retouren und Gutschriften in plentymarkets." };
+    }
+    try {
+      const rows = entries(await this.#get("orders", external ? [["externalOrderId", external], ["itemsPerPage", "50"]] : [["contactId", contact!], ["itemsPerPage", "50"]]));
+      const children: Json[] = [];
+      let unchecked = 0;
+      for (const row of rows) {
+        const type = num(row.typeId);
+        if (type !== ORDER_TYPE_RETURN && type !== ORDER_TYPE_CREDIT_NOTE) continue;
+        // A list row may come without orderReferences: read that order on its own (at most 10).
+        let full = row;
+        if (!Array.isArray(row.orderReferences) && unchecked < 10) {
+          unchecked++;
+          full = (await this.#order(String(row.id))) ?? row;
+        }
+        if (!external && arr(full.orderReferences).length === 0) continue;
+        if (isChildOf(full, order)) children.push(full);
+      }
+      return { children };
+    } catch (error) {
+      return { children: [], error: `Retouren und Gutschriften konnten in plentymarkets nicht gelesen werden (${(error as Error).message}).` };
+    }
+  }
+
   async #record(order: Json): Promise<OrderRecord> {
-    const [names, packageNumbers] = await Promise.all([this.#names(), this.#packageNumbers(order)]);
+    const [names, packageNumbers, related] = await Promise.all([this.#names(), this.#packageNumbers(order), this.#children(order)]);
     const statusKey = num(order.statusId);
     return mapPlentyOrder(order, new Date().toISOString(), {
       statusName: statusKey !== undefined ? names.statuses.get(String(statusKey)) : undefined,
       referrerName: num(order.referrerId) !== undefined ? names.referrers.get(String(num(order.referrerId))) : undefined,
       packageNumbers,
+      statusNames: names.statuses,
+      children: related.children,
+      ...(related.error ? { childrenError: related.error } : {}),
     });
+  }
+
+  /** A return or credit note leads to its sales order; any other order type stays as it is. */
+  async #customerOrder(row: Json): Promise<{ order: Json; via?: string } | null> {
+    const type = num(row.typeId);
+    if (type === undefined || CUSTOMER_ORDER_TYPES.has(type)) return { order: row };
+    if (type !== ORDER_TYPE_RETURN && type !== ORDER_TYPE_CREDIT_NOTE) return null;
+    const origin = originOrderId(row);
+    if (!origin || !/^\d{1,12}$/.test(origin)) return null;
+    const parent = await this.#order(origin);
+    if (!parent || String(parent.id) !== origin) return null;
+    return { order: parent, via: `${type === ORDER_TYPE_RETURN ? "Retoure" : "Gutschrift"} ${String(row.id)}` };
   }
 
   async findOrders(references: ReadonlyArray<ReferenceQuery>, scope: OrderScopeRule): Promise<OrderLookupResult> {
@@ -413,12 +566,17 @@ export class PlentyOrderProvider implements OrderProvider {
           if (field === "orderId") {
             if (!/^\d{1,12}$/.test(value)) continue;
             const row = await this.#order(value);
-            if (row && String(row.id) === value) consider(row, `Auftrags-ID=${value}`);
+            if (!row || String(row.id) !== value) continue;
+            const hit = await this.#customerOrder(row);
+            if (hit) consider(hit.order, `Auftrags-ID=${value}${hit.via ? ` (${hit.via})` : ""}`);
           } else {
             const rows = entries(await this.#get("orders", [["externalOrderId", value], ["itemsPerPage", "20"]]));
             // Exact comparison on the record: plenty ignores unknown filters silently.
+            // Returns and credit notes carry the same number; they belong to the sales order, not next to it.
             for (const row of rows) {
               if (externalOrderNumber(row) !== value) continue;
+              const type = num(row.typeId);
+              if (type !== undefined && !CUSTOMER_ORDER_TYPES.has(type)) continue;
               const full = (await this.#order(String(row.id))) ?? row;
               consider(full, `Externe Auftragsnummer=${value}`);
             }

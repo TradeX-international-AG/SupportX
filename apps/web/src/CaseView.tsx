@@ -18,7 +18,7 @@ import { AmazonOfferCard, LISTING_STATE, listingActionText, type ListingAction }
 import { AmazonRefundCard, type MarketplaceRefund } from "./AmazonRefund.tsx";
 import { CreditNoteCard, type CaseCreditNote } from "./CreditNote.tsx";
 import { AMAZON_ORDER_ID } from "../../../packages/core/amazon-refund.ts";
-import { RETURN_STATUS_DE, returnSummary, type ReturnFact, type ReturnSummary } from "../../../packages/core/returns.ts";
+import { returnStatusText, returnSummary, type ReturnFact, type ReturnSummary } from "../../../packages/core/returns.ts";
 import type { RefundDue } from "../../../packages/core/refund-due.ts";
 import { formatMoney, type ReturnCheck } from "../../../packages/core/return-check.ts";
 import { formatAmount, type RefundListItem } from "../../../packages/core/refund-list.ts";
@@ -1141,7 +1141,7 @@ function ReturnBox({ order, canEdit, onRefresh }: { order: OrderSnapshot; canEdi
         <ul>
           {rs.returns.map((r) => (
             <li key={r.id} className="small">
-              <strong>{r.returnNumber ?? "Retoure"}</strong> · {r.erpStatus ? RETURN_STATUS_DE[r.erpStatus] ?? r.erpStatus : "ohne Status"}{r.erpStatusAt ? ` (${fmtDate(r.erpStatusAt)})` : ""}
+              <strong>{r.returnNumber ?? "Retoure"}</strong> · {r.erpStatus ? returnStatusText(r.erpStatus) : "ohne Status"}{r.erpStatusAt ? ` (${fmtDate(r.erpStatusAt)})` : ""}
               {r.createdAt && <span className="muted"> · angelegt {fmtDate(r.createdAt)}</span>}
               {r.items.length > 0 && <div className="muted">{r.items.map((i) => `${i.quantity} × ${i.title ?? "Position"}${i.reason ? ` (Grund: ${i.reason})` : ""}`).join(", ")}</div>}
             </li>

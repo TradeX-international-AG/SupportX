@@ -1,6 +1,6 @@
 import { trackingHref } from "./tracking.ts";
 import { erpName, type AllowedFact, type OrderRecord, type ShipmentFact } from "./contracts.ts";
-import { RETURN_STATUS_DE, receivedAt } from "./returns.ts";
+import { returnStatusText, receivedAt } from "./returns.ts";
 
 const SHIPMENT_STATUS_DE: Readonly<Record<string, string>> = {
   NEW: "angelegt, noch nicht als versendet gebucht",
@@ -76,7 +76,7 @@ export function buildOrderFacts(order: OrderRecord): AllowedFact[] {
     facts.push({ id: "returns.none", text: "Zu dieser Bestellung ist im ERP keine Retoure angelegt.", source, observedAt });
   }
   order.returns?.forEach((ret, i) => {
-    const status = ret.erpStatus ? RETURN_STATUS_DE[ret.erpStatus] ?? ret.erpStatus : "ohne Status";
+    const status = ret.erpStatus ? returnStatusText(ret.erpStatus) : "ohne Status";
     const at = receivedAt(ret) ?? ret.erpStatusAt;
     const items = ret.items.length ? ` Enthält: ${ret.items.map((it) => `${it.quantity} × ${it.title ?? "Position"}`).join(", ")}.` : "";
     facts.push({
