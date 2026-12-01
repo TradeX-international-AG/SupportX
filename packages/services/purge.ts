@@ -11,6 +11,7 @@ export async function purgeWorkspace(tx: Tx, workspaceId: string): Promise<void>
     "DELETE FROM refund_entries WHERE workspace_id = $1",
     "DELETE FROM outbox WHERE workspace_id = $1",
     "DELETE FROM approvals WHERE workspace_id = $1",
+    "DELETE FROM reply_examples WHERE workspace_id = $1",
     "DELETE FROM drafts WHERE workspace_id = $1",
     "DELETE FROM order_links WHERE workspace_id = $1",
     "DELETE FROM internal_notes WHERE workspace_id = $1",

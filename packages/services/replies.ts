@@ -19,6 +19,7 @@ import { attachToNewDraft, outboxAttachments, supersedeOpenDrafts } from "./docu
 import { customerImagesForDraft } from "./attachments.ts";
 import { actorId, requireRole, ServiceError, type Actor, type AppContext } from "./context.ts";
 import { enqueue } from "./jobs.ts";
+import { examplesFor, recordReplyExample } from "./learning.ts";
 
 interface ConversationRow {
   id: string;
@@ -32,6 +33,7 @@ interface ConversationRow {
   external_thread_key: string;
   customer_address: string | null;
   customer_name: string | null;
+  topic: string | null;
 }
 
 interface DraftRow {
@@ -46,6 +48,10 @@ interface DraftRow {
   cited_fact_ids: string[];
   issues: DraftIssue[];
   document_ids: string[];
+  original_body: string | null;
+  generated_by: string;
+  decision: string | null;
+  intent: string;
 }
 
 interface WorkspaceRow {
@@ -89,7 +95,11 @@ export function titleHintsFor(order: OrderRecord | null, latestCustomerText: str
   return checkTitles(customerText(latestCustomerText), order.lines.map((l) => ({ position: l.position, title: l.title, articleName: l.articleName, quantity: l.quantity }))).map((h) => h.text);
 }
 
-export async function generateDraft(ctx: AppContext, workspaceId: string, conversationId: string, decision?: ReplyDecision, opts: { rulesOnly?: boolean } = {}): Promise<string | null> {
+/**
+ * opts.auto: the reply written ahead on arrival, before anyone opened the case. It is
+ * dropped when a draft for the same customer message exists by then (a person was faster).
+ */
+export async function generateDraft(ctx: AppContext, workspaceId: string, conversationId: string, decision?: ReplyDecision, opts: { rulesOnly?: boolean; auto?: boolean } = {}): Promise<string | null> {
   const conv = await loadConversation(ctx.db, workspaceId, conversationId);
   if (!conv.latest_inbound_message_id) return null;
   const ws = (await one<WorkspaceRow>(ctx.db, "SELECT reply_signature, reply_tone, default_language, allowed_link_prefixes, ai_enabled, ai_secret_id FROM workspaces WHERE id = $1", [workspaceId]))!;
@@ -124,6 +134,9 @@ export async function generateDraft(ctx: AppContext, workspaceId: string, conver
     ],
     customerImages: photos.images,
   };
+  // What the team sent in similar cases. Only the AI writer reads it; templates stay fixed.
+  const examples = opts.rulesOnly ? [] : await examplesFor(ctx.db, workspaceId, conversationId, conv.topic, decision ?? null);
+  if (examples.length) input.examples = examples.map(({ id: _id, ...e }) => e);
 
   let proposal: Proposal;
   let generatedBy = provider.id;
@@ -167,24 +180,26 @@ export async function generateDraft(ctx: AppContext, workspaceId: string, conver
     const locked = await loadConversation(tx, workspaceId, conversationId, true);
     // A newer message arrived while the model was working: that message has its own job.
     if (locked.version !== conv.version || locked.latest_inbound_message_id !== conv.latest_inbound_message_id) return null;
+    if (opts.auto && await one(tx, "SELECT 1 FROM drafts WHERE workspace_id = $1 AND conversation_id = $2 AND inbound_message_id = $3", [workspaceId, conversationId, locked.latest_inbound_message_id])) return null;
     const previousFiles = await supersedeOpenDrafts(tx, workspaceId, conversationId);
     const draft = await one<{ id: string }>(
       tx,
       `INSERT INTO drafts (workspace_id, conversation_id, based_on_conversation_version, inbound_message_id, order_link_id, intent, summary, body,
-         cited_fact_ids, facts, missing_information, suggested_actions, risks, issues, generated_by, ai_model, prompt_version, decision, damage_assessment)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19) RETURNING id`,
+         cited_fact_ids, facts, missing_information, suggested_actions, risks, issues, generated_by, ai_model, prompt_version, decision, damage_assessment, original_body, example_ids)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$8,$20::uuid[]) RETURNING id`,
       [
         workspaceId, conversationId, locked.version, locked.latest_inbound_message_id, linkId, proposal.intent,
         [proposal.summary, providerNote].filter(Boolean).join(" "), proposal.replyText, [...proposal.citedFactIds],
         JSON.stringify(facts), JSON.stringify(proposal.missingInformation), JSON.stringify(proposal.suggestedActions), risks,
         JSON.stringify(issues), generatedBy, model, promptVersion, decision ?? null, damage ? JSON.stringify({ ...damage, photos: photos.images.filter((i) => i.data).length }) : null,
+        generatedBy !== "rules" ? examples.map((e) => e.id) : [],
       ],
     );
     await attachToNewDraft(tx, workspaceId, conversationId, draft!.id, { previous: previousFiles });
     await tx.query("UPDATE conversations SET last_error = $3 WHERE workspace_id = $1 AND id = $2", [workspaceId, conversationId, providerNote]);
     // An AI draft refines the topic sorted on arrival; a person's choice stays.
     if (generatedBy !== "rules") await tx.query("UPDATE conversations SET topic = $3, topic_source = 'ai' WHERE workspace_id = $1 AND id = $2 AND topic_source IS DISTINCT FROM 'person'", [workspaceId, conversationId, proposal.intent]);
-    await audit(tx, { type: "system", workspaceId }, "draft.generated", "draft", draft!.id, { provider: generatedBy, model, intent: proposal.intent, blocking: hasBlockingIssue(issues) });
+    await audit(tx, { type: "system", workspaceId }, "draft.generated", "draft", draft!.id, { provider: generatedBy, model, intent: proposal.intent, blocking: hasBlockingIssue(issues), auto: opts.auto === true, examples: examples.length });
     return draft!.id;
   });
 }
@@ -616,6 +631,8 @@ async function queueInTx(ctx: AppContext, tx: Tx, actor: Actor, approvalId: stri
   }
   await enqueue(tx, { workspaceId: actor.workspaceId, type: "outbox.dispatch", payload: { outboxId }, dedupeKey: `outbox.dispatch:${outboxId}`, maxAttempts: 3 });
   await audit(tx, actor, "reply.queued", "outbox", outboxId, { approvalId, draftId: check.draft.id });
+  // What a person sends is what the team wanted: later drafts for similar cases learn from it.
+  if (actor.type === "user") await recordReplyExample(tx, actor.workspaceId, check.draft);
   return outboxId;
 }
 

@@ -120,7 +120,7 @@ export function loadDemoMails(graph: FakeGraph): Map<string, { id: string; conve
 
 /**
  * Process all jobs, then act like a person who asks for a reply on every open request
- * (replies are never written on their own), and process those too.
+ * (in case a proposal written on arrival is missing), and process those too.
  */
 export async function drainWithDrafts(h: Harness, maxJobs = 500): Promise<void> {
   await drainJobs(h.ctx, { maxJobs });

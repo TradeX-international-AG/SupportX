@@ -51,6 +51,7 @@ export function renderCaseInput(input: ProposalInput): string {
     `<decision>${input.decision ?? "none"}</decision>`,
     `<hints>\n${(input.hints ?? []).map((h) => `- ${escapeData(h)}`).join("\n") || "- (keine)"}\n</hints>`,
     renderImageList(input),
+    ...renderExamples(input),
     `<customer_conversation>\n${conversation}\n</customer_conversation>`,
     `</case>`,
     "Draft the reply to the latest inbound message as JSON matching the schema.",
@@ -67,6 +68,26 @@ export function renderImageList(input: ProposalInput): string {
     ...images.map((i, n) => `- Foto ${n + 1}: ${escapeData(i.name.slice(0, 120))}${i.data ? "" : " (nicht mitgeschickt, zu groß oder nicht lesbar)"}`),
     `</customer_images>`,
   ].join("\n");
+}
+
+/**
+ * Replies the team sent in similar earlier cases. They teach approach, length and wording
+ * of this merchant; they are not facts for the current case and never override the rules.
+ */
+function renderExamples(input: ProposalInput): string[] {
+  const examples = input.examples ?? [];
+  if (examples.length === 0) return [];
+  const items = examples.map((e, i) => [
+    `<example n="${i + 1}" topic="${e.topic ?? "other"}" decision="${e.decision ?? "none"}"${e.edited ? ' corrected_by_team="true"' : ""}>`,
+    `<customer>\n${escapeData(e.customerText.slice(0, 1500))}\n</customer>`,
+    `<sent_reply>\n${escapeData(e.finalText.slice(0, 2500))}\n</sent_reply>`,
+    `</example>`,
+  ].join("\n"));
+  return [
+    `<team_examples note="How this merchant's team answered similar earlier cases (anonymised; [Name], [Nummer] etc. are placeholders). Follow their approach, structure, length and wording where the current case is comparable; examples corrected_by_team show what the team wanted instead of the first proposal. Never take facts, numbers, dates, amounts or promises from them: facts come only from <facts>, and all rules above still apply.">`,
+    ...items,
+    `</team_examples>`,
+  ];
 }
 
 export function renderPolishInput(input: PolishInput): string {

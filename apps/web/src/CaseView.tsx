@@ -34,7 +34,7 @@ interface Draft {
   id: string; version: number; status: string; intent: string; summary: string; body: string;
   cited_fact_ids: string[]; facts: Fact[]; missing_information: string[]; suggested_actions: string[]; risks: string[];
   damage_assessment?: { finding: string; refundPercent: number | null; photos?: number } | null;
-  issues: Issue[]; decision: string | null; document_ids?: string[]; generated_by: string; ai_model: string | null; prompt_version: string | null; created_at: string; updated_at: string;
+  issues: Issue[]; decision: string | null; document_ids?: string[]; example_count?: number; generated_by: string; ai_model: string | null; prompt_version: string | null; created_at: string; updated_at: string;
 }
 interface Parcel { id?: string; trackingId?: string; trackingUrl?: string; carrierId?: string; source: string; weightKg?: number }
 interface Shipment {
@@ -1258,18 +1258,21 @@ function OrderDetails({ order, links, origin, invoices, returns, refund, check, 
 }
 
 type DraftJob =
-  | { state: "writing"; decision: string | null; attempts: number; lastError: string | null; retryAt: string | null }
-  | { state: "failed"; decision: string | null; error: string; at: string }
+  | { state: "writing"; decision: string | null; auto?: boolean; attempts: number; lastError: string | null; retryAt: string | null }
+  | { state: "failed"; decision: string | null; auto?: boolean; error: string; at: string }
   | { state: "skipped"; decision: string | null; at: string };
 
 const DECISION_LABEL: Record<string, string> = { customer_right: "Kunde hat recht", customer_wrong: "Kunde hat nicht recht", ask_customer: "Erst nachfragen", wrap_up: "Abschluss mit Dank", custom: "Individuell", invoice: "Rechnung senden", refund: "Bestellung erstatten" };
 const WRITER_NOTE: Record<string, string> = {
-  own_key: "Die Antwort schreibt Claude über euren Schlüssel. Jeder Klick kostet Claude-Guthaben.",
-  installation: "Die Antwort schreibt Claude. Jeder Klick kostet Claude-Guthaben.",
+  own_key: "Die Antwort schreibt Claude über euren Schlüssel. Jede Antwort, auch der Vorschlag beim Eingang, kostet Claude-Guthaben (meist 3 bis 6 Cent).",
+  installation: "Die Antwort schreibt Claude. Jede Antwort, auch der Vorschlag beim Eingang, kostet Claude-Guthaben (meist 3 bis 6 Cent).",
   rules: "Die Antwort kommt aus einer Vorlage, ohne KI-Kosten.",
 };
 
-/** First a person decides, then the reply is written: nothing is generated (or paid for) on its own. */
+/**
+ * A neutral reply proposal is written on arrival (if switched on in the settings). A decision
+ * button rewrites it with that decision; nothing is ever sent without a person's click.
+ */
 function Decision({ current, hasDraft, writer, pendingOrder, invoices, orderUnique, onInvoice, onDecide, onCompose, snippets, onSnippet, files, draftJob }: {
   current: string | null; hasDraft: boolean; writer: string; pendingOrder: boolean; invoices: string[]; orderUnique: boolean; onInvoice: () => void; onDecide: (decision: string) => Promise<void>; onCompose: (instruction: string) => void;
   draftJob: DraftJob | null;
@@ -1286,6 +1289,8 @@ function Decision({ current, hasDraft, writer, pendingOrder, invoices, orderUniq
   const ai = writer !== "rules";
   const writing = asking !== null || draftJob?.state === "writing";
   const label = (key: string | null | undefined) => (key ? `„${DECISION_LABEL[key] ?? key}“` : "");
+  // The proposal written on arrival has no decision: say so instead of an empty label.
+  const what = (key: string | null | undefined, auto?: boolean) => (!key && auto ? "den Antwortvorschlag" : key ? `die Antwort ${label(key)}` : "die Antwort");
   const decide = async (key: string) => {
     if (writing) return;
     setClickError(null);
@@ -1300,7 +1305,7 @@ function Decision({ current, hasDraft, writer, pendingOrder, invoices, orderUniq
   };
   return (
     <div className="decision">
-      <p className="small"><strong>{hasDraft ? "Andere Entscheidung? Dann wird die Antwort neu geschrieben." : "Erst entscheiden, dann wird die Antwort geschrieben."}</strong>{pendingOrder ? " Die Bestellung wird noch gesucht." : ""}</p>
+      <p className="small"><strong>{hasDraft ? "Andere Entscheidung? Dann wird die Antwort neu geschrieben." : "Entscheiden, dann wird die Antwort geschrieben."}</strong>{pendingOrder ? " Die Bestellung wird noch gesucht." : ""}</p>
       <div className="row wrap">
         {Object.entries(DECISION_LABEL).filter(([key]) => key !== "custom" && key !== "invoice" && key !== "refund" && key !== "wrap_up").map(([key, label]) => (
           <button key={key} className={current === key ? "primary" : key === "customer_right" && !hasDraft ? "primary" : ""} disabled={writing} aria-busy={asking === key || (draftJob?.state === "writing" && draftJob.decision === key)} onClick={() => void decide(key)}>
@@ -1326,7 +1331,7 @@ function Decision({ current, hasDraft, writer, pendingOrder, invoices, orderUniq
       {writing && (
         <p className="notice ok writing" role="status">
           <span className="spinner" aria-hidden="true" />
-          <span>{ai ? "Claude schreibt" : "Die Vorlage schreibt"} die Antwort {label(asking ?? draftJob?.decision)} … {ai ? "Das dauert meist 10 bis 30 Sekunden." : ""} Sie erscheint dann unten im Antwortfeld.
+          <span>{ai ? "Claude schreibt" : "Die Vorlage schreibt"} {what(asking ?? draftJob?.decision, asking === null && draftJob?.state === "writing" && draftJob.auto)} … {ai ? "Das dauert meist 10 bis 30 Sekunden." : ""} Sie erscheint dann unten im Antwortfeld.
           {draftJob?.state === "writing" && draftJob.lastError && (
             <><br />Versuch {draftJob.attempts} ist fehlgeschlagen: {draftJob.lastError}{draftJob.retryAt ? ` Neuer Versuch ${fmtDate(draftJob.retryAt)}.` : ""}</>
           )}
@@ -1335,7 +1340,7 @@ function Decision({ current, hasDraft, writer, pendingOrder, invoices, orderUniq
       )}
       {clickError && <p className="notice bad" role="alert">{clickError}</p>}
       {!writing && draftJob?.state === "failed" && (
-        <p className="notice bad" role="alert">Die Antwort {label(draftJob.decision)} konnte nicht geschrieben werden ({fmtDate(draftJob.at)}): {draftJob.error} Bitte erneut klicken oder „Individuell“ nutzen.</p>
+        <p className="notice bad" role="alert">{what(draftJob.decision, draftJob.auto).replace(/^d/, "D")} konnte nicht geschrieben werden ({fmtDate(draftJob.at)}): {draftJob.error} Bitte erneut klicken oder „Individuell“ nutzen.</p>
       )}
       {!writing && draftJob?.state === "skipped" && (
         <p className="notice bad" role="alert">Es wurde keine neue Antwort {label(draftJob.decision)} geschrieben, weil inzwischen eine neue Kundennachricht eingegangen ist. Bitte die neue Nachricht lesen und erneut entscheiden.</p>
@@ -1396,7 +1401,7 @@ function DraftEditor(props: {
     <div className="draft">
       <div className="row wrap small">
         {draft.risks.map((r) => <span key={r} className="pill warn">Achtung: {RISK_LABEL[r] ?? r}</span>)}
-        <span className="muted">{draft.decision ? `${DECISION_LABEL[draft.decision] ?? draft.decision}, ` : ""}Entwurf {draft.generated_by === "rules" ? "aus Vorlage" : draft.generated_by === "snippet" ? "aus Textbaustein" : draft.generated_by === "person" ? "nach deiner Vorgabe" : "von der KI"}{draft.status === "edited" ? ", bearbeitet" : ""}, {fmtDate(draft.updated_at)}{draft.decision === "wrap_up" ? ". Nach dem Senden ist der Fall erledigt." : ""}</span>
+        <span className="muted">{draft.decision ? `${DECISION_LABEL[draft.decision] ?? draft.decision}, ` : ""}{!draft.decision && (draft.generated_by === "claude" || draft.generated_by === "rules") ? "Vorschlag beim Eingang, " : ""}Entwurf {draft.generated_by === "rules" ? "aus Vorlage" : draft.generated_by === "snippet" ? "aus Textbaustein" : draft.generated_by === "person" ? "nach deiner Vorgabe" : "von der KI"}{draft.example_count ? `, mit ${draft.example_count} ${draft.example_count === 1 ? "früheren Antwort" : "früheren Antworten"} eures Teams als Vorbild` : ""}{draft.status === "edited" ? ", bearbeitet" : ""}, {fmtDate(draft.updated_at)}{draft.decision === "wrap_up" ? ". Nach dem Senden ist der Fall erledigt." : ""}</span>
       </div>
       <textarea ref={area} value={body} onChange={(e) => setBody(e.target.value)} rows={10} readOnly={!canEdit} />
       {canEdit && props.snippets.length > 0 && (

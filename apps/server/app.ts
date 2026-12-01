@@ -12,6 +12,7 @@ import { actorFor, changePassword, login, logout, userForSession, workspacesFor 
 import { deleteSnippet, listSnippets, saveSnippet } from "../../packages/services/snippets.ts";
 import { addTeamMember, listTeam, removeTeamMember, setTeamPassword, setTeamRole } from "../../packages/services/team.ts";
 import { setAutomation, setCaseTopic } from "../../packages/services/automation.ts";
+import { forgetReplyExamples } from "../../packages/services/learning.ts";
 import { addNote, assign, closeAllInTab, caseCounts, checkWorkspaceAiKey, deleteCategoryRule, exportCasesCsv, getCase, getSettings, leavePresence, listCases, setCaseCategory, previewSubjectPattern, touchPresence, setOutcome, setStatus, setSetupConfirmation, setWorkspaceAiKey, updateWorkspaceSettings, type CaseFilter } from "../../packages/services/cases.ts";
 import {
   addRoutingRule,
@@ -535,10 +536,11 @@ export async function buildServer(ctx: AppContext, opts: { logger?: boolean; eba
   // --- Settings (owner) -------------------------------------------------------
   app.get("/api/w/:ws/settings", async (req) => getSettings(ctx, await actor(req)));
   app.put("/api/w/:ws/settings", async (req) => {
-    const body = parse(z.object({ replySignature: z.string().max(1000).optional(), replyTone: z.string().max(200).optional(), allowedLinkPrefixes: z.array(z.string().max(300)).max(20).optional(), aiEnabled: z.boolean().optional(), autoInvoice: z.enum(["off", "draft", "send"]).optional(), replyDeadlines: z.record(z.string(), z.union([z.number(), z.string()])).optional() }), req.body);
+    const body = parse(z.object({ replySignature: z.string().max(1000).optional(), replyTone: z.string().max(200).optional(), allowedLinkPrefixes: z.array(z.string().max(300)).max(20).optional(), aiEnabled: z.boolean().optional(), autoInvoice: z.enum(["off", "draft", "send"]).optional(), replyDeadlines: z.record(z.string(), z.union([z.number(), z.string()])).optional(), preDraft: z.boolean().optional(), learnFromReplies: z.boolean().optional() }), req.body);
     await updateWorkspaceSettings(ctx, await actor(req), body);
     return { ok: true };
   });
+  app.delete("/api/w/:ws/reply-examples", async (req) => ({ deleted: await forgetReplyExamples(ctx, await actor(req)) }));
   app.post("/api/w/:ws/setup-confirmations", async (req) => {
     const body = parse(z.object({ platform: z.string().max(40), done: z.boolean() }), req.body);
     await setSetupConfirmation(ctx, await actor(req), body);

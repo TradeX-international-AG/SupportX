@@ -17,9 +17,10 @@ afterEach(async () => {
 after(closeDb);
 
 describe("decision before the reply", () => {
-  it("writes no reply on its own, only after a person decided, and keeps the decision", async () => {
+  it("writes no reply on its own when pre-drafts are off, only after a person decided, and keeps the decision", async () => {
     h = await createHarness();
     const s = await seedWorkspace(h);
+    await h.ctx.db.query("UPDATE workspaces SET pre_draft = false WHERE id = $1", [s.workspaceId]);
     loadDemoMails(h.graph);
     await enqueue(h.ctx.db, { workspaceId: s.workspaceId, type: "mail.sync", payload: { connectionId: s.connectionId }, dedupeKey: `mail.sync:${s.connectionId}` });
     await drainJobs(h.ctx, { maxJobs: 500 });
@@ -140,6 +141,7 @@ describe("decision before the reply", () => {
     assert.equal(draft.id, worded.draftId);
     assert.match(draft.body, /wir entschuldigen uns: sorry, richtige Farbe geht heute raus/);
     const rows = await many<{ status: string; decision: string }>(h.ctx.db, "SELECT status, decision FROM drafts WHERE conversation_id = $1 ORDER BY created_at", [conv.id]);
-    assert.deepEqual(rows.map((r) => [r.status, r.decision]), [["superseded", "custom"], ["edited", "custom"]]);
+    // First the proposal written on arrival (no decision), then the two typed replies.
+    assert.deepEqual(rows.map((r) => [r.status, r.decision]), [["superseded", null], ["superseded", "custom"], ["edited", "custom"]]);
   });
 });

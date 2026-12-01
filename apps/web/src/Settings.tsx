@@ -4,6 +4,7 @@ import { DhlTrackingCard } from "./DhlTracking.tsx";
 import { DhlReturnsCard } from "./DhlReturns.tsx";
 import { PhoneHotlineCard } from "./PhoneHotline.tsx";
 import { api, fmtDate, PLATFORM_LABEL, ROLE_HINT, ROLE_LABEL } from "./api.ts";
+import { INTENT_LABEL } from "./Inbox.tsx";
 import { DEADLINE_PLATFORMS, DEFAULT_REPLY_DEADLINES, MAX_DEADLINE_HOURS } from "../../../packages/core/deadline.ts";
 import { isStale, sinceLabel } from "../../../packages/core/fetch-freshness.ts";
 import { SNIPPET_PLACEHOLDERS } from "../../../packages/core/snippet-placeholders.ts";
@@ -28,7 +29,8 @@ interface Rule { id: string; connection_id: string; priority: number; match_type
 interface Route { id: string; connection_id: string; source_platform: string; evidence_note: string; verified_at: string; verified_by: string | null }
 interface Descriptor { platform: string; label: string; transport: string; implementation: string; receive: string; reply: string; accountTestNeeded: string[]; notes: string }
 interface SettingsData {
-  workspace: { name: string; auto_invoice?: "off" | "draft" | "send"; reply_signature: string; reply_tone: string; allowed_link_prefixes: string[]; ai_enabled: boolean; has_ai_key: boolean; ai_key_hint: string | null; setup_confirmations: Record<string, { at: string; by: string | null }>; reply_deadlines?: Record<string, number>; automations?: Record<string, { mode: "off" | "draft" | "send"; since: string | null }> };
+  workspace: { name: string; auto_invoice?: "off" | "draft" | "send"; reply_signature: string; reply_tone: string; allowed_link_prefixes: string[]; ai_enabled: boolean; has_ai_key: boolean; ai_key_hint: string | null; setup_confirmations: Record<string, { at: string; by: string | null }>; reply_deadlines?: Record<string, number>; automations?: Record<string, { mode: "off" | "draft" | "send"; since: string | null }>; pre_draft?: boolean; learn_from_replies?: boolean };
+  learning?: { total: number; edited: number; byTopic: Array<{ topic: string; count: number }> };
   accounts: Account[]; connections: Connection[]; rules: Rule[]; routes: Route[];
   erp: null | { provider?: "weclapp" | "plentymarkets"; username?: string | null; base_url: string; search_fields: string[]; has_secret: boolean; status: string; last_checked_at: string | null; last_error: string | null; credit_notes_enabled?: boolean };
   categoryRules: Array<{ id: string; match_type: string; pattern: string; category: "support" | "info"; hits: number; last_hit_at: string | null }>;
@@ -267,6 +269,12 @@ export function Settings({ workspaceId, role }: { workspaceId: string; role: Rol
       </section>
 
       <WorkspaceForm data={data} owner={owner} onSave={(body) => act(() => api("PUT", `${base}/settings`, body), () => "Gespeichert.")} />
+      <LearningCard
+        data={data}
+        owner={owner}
+        onSave={(body) => void act(() => api("PUT", `${base}/settings`, body), () => "Gespeichert.")}
+        onForget={() => void act(() => api<{ deleted: number }>("DELETE", `${base}/reply-examples`), (r) => `${(r as { deleted: number }).deleted} gespeicherte Antworten gelöscht.`)}
+      />
 
       <SnippetsCard base={base} canEdit={role !== "viewer"} />
       <DeadlinesCard value={data.workspace.reply_deadlines ?? {}} owner={owner} onSave={(replyDeadlines) => act(() => api("PUT", `${base}/settings`, { replyDeadlines }), () => "Antwortfrist gespeichert.")} />
@@ -1000,6 +1008,32 @@ const AUTO_INVOICE: Record<"off" | "draft" | "send", string> = {
 };
 
 /** Customer asks for the invoice: what SupportX does on its own (no AI, fixed template). */
+/** Reply written on arrival, and learning from what the team sent. Both on by default. */
+function LearningCard({ data, owner, onSave, onForget }: { data: SettingsData; owner: boolean; onSave: (body: unknown) => void; onForget: () => void }) {
+  const preDraft = data.workspace.pre_draft ?? true;
+  const learn = data.workspace.learn_from_replies ?? true;
+  const learning = data.learning ?? { total: 0, edited: 0, byTopic: [] };
+  const ai = data.workspace.ai_enabled && (data.workspace.has_ai_key || data.ai.provider === "claude");
+  return (
+    <section className="card">
+      <h3>Antwortvorschläge und Lernen</h3>
+      <label className="row"><input type="checkbox" checked={preDraft} disabled={!owner} onChange={(e) => onSave({ preDraft: e.target.checked })} /> Jede neue Kundenanfrage bekommt beim Eingang einen Antwortvorschlag</label>
+      <p className="muted small">
+        Der Vorschlag steht schon im Antwortfeld, wenn der Fall geöffnet wird. Gesendet wird nur per Klick. Ein Klick auf „Kunde hat recht“ und die anderen Entscheidungen schreibt ihn neu.
+        {ai ? " Mit Claude kostet jeder Vorschlag Claude-Guthaben, meist 3 bis 6 Cent je Fall (Opus 5.5, mittlerer Denkaufwand)." : " Ohne Claude kommt er aus der Regelvorlage, ohne Kosten."}
+      </p>
+      <label className="row"><input type="checkbox" checked={learn} disabled={!owner} onChange={(e) => onSave({ learnFromReplies: e.target.checked })} /> Aus gesendeten Antworten lernen</label>
+      <p className="muted small">
+        Was ihr sendet, merkt sich SupportX je Thema und Entscheidung, auch was ihr am Vorschlag geändert habt. Neue Vorschläge in ähnlichen Fällen bekommen bis zu drei dieser Antworten als Vorbild. Namen, Adressen, E-Mails, Telefonnummern, Bestell- und Paketnummern, Links und die Signatur werden vorher ersetzt. Fakten nimmt Claude weiter nur aus der aktuellen Bestellung.
+      </p>
+      <p className="small">
+        {learning.total === 0 ? "Noch keine gesendete Antwort gespeichert." : `${learning.total} gesendete Antworten gespeichert, davon ${learning.edited} von euch geändert oder selbst geschrieben: ${learning.byTopic.map((t) => `${INTENT_LABEL[t.topic] ?? t.topic} ${t.count}`).join(", ")}.`}
+      </p>
+      {owner && learning.total > 0 && <button className="link" onClick={onForget}>Gespeicherte Antworten löschen</button>}
+    </section>
+  );
+}
+
 function AutoInvoiceCard({ value, owner, onChange }: { value: "off" | "draft" | "send"; owner: boolean; onChange: (v: "off" | "draft" | "send") => void }) {
   return (
     <section className="card">

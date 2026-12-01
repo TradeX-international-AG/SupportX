@@ -407,6 +407,8 @@ export interface ProposalInput {
    * providers that can look at images; the count alone stops "send us a photo".
    */
   customerImages?: ReadonlyArray<CustomerImage>;
+  /** Earlier replies the team sent in similar cases (anonymised), as guidance for approach and wording. */
+  examples?: ReadonlyArray<ReplyExample>;
 }
 
 export interface CustomerImage {
@@ -421,6 +423,16 @@ export interface DamageAssessment {
   finding: string;
   /** Suggested partial refund in percent of the goods value of the order; null when the photos do not allow an estimate. */
   refundPercent: number | null;
+}
+
+/** A reply a person sent in an earlier, similar case. Personal and order data are replaced by markers. */
+export interface ReplyExample {
+  topic: string | null;
+  decision: string | null;
+  customerText: string;
+  finalText: string;
+  /** True when the person changed the proposed text before sending. */
+  edited: boolean;
 }
 
 export type ReplyDecision = "customer_right" | "customer_wrong" | "ask_customer" | "wrap_up";

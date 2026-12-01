@@ -5,6 +5,7 @@ import { many } from "../storage/db.ts";
 import { reopenDueFollowUps } from "./cases.ts";
 import type { AppContext } from "./context.ts";
 import { runMailSync } from "./ingestion.ts";
+import { queuePreDrafts } from "./learning.ts";
 import { claimJob, completeJob, enqueue, failJob, type JobRow } from "./jobs.ts";
 import { enrichConversation, RetryableError } from "./matching.ts";
 import type { ReplyDecision } from "../core/contracts.ts";
@@ -58,13 +59,15 @@ export async function runJob(ctx: AppContext, job: JobRow): Promise<void> {
       // Invoice requests and parcel questions: only when the workspace switched it on (no AI, fixed template).
       await autoInvoice(ctx, ws, p.conversationId!);
       await autoParcelStatus(ctx, ws, p.conversationId!);
+      // Every open request gets its reply written ahead, so it is there when someone opens the case.
+      await queuePreDrafts(ctx, { workspaceId: ws, conversationId: p.conversationId! });
       return;
     case "order.match":
       // Only the weclapp lookup, e.g. for a marketplace refund notice: no AI, no automatic reply.
       await enrichConversation(ctx, ws, p.conversationId!);
       return;
     case "case.draft":
-      await generateDraft(ctx, ws, p.conversationId!, p.decision as ReplyDecision | undefined);
+      await generateDraft(ctx, ws, p.conversationId!, p.decision as ReplyDecision | undefined, { auto: (job.payload as { auto?: boolean }).auto === true });
       return;
     case "outbox.dispatch":
       await dispatchOutbox(ctx, ws, p.outboxId!);
@@ -130,4 +133,6 @@ export async function scheduleTick(ctx: AppContext): Promise<void> {
   await sweepStaleDispatches(ctx);
   await reopenDueFollowUps(ctx);
   await sortUnsortedCases(ctx);
+  // Catch-up: open requests from before the switch, or whose draft job was lost.
+  await queuePreDrafts(ctx, { limit: 20 });
 }

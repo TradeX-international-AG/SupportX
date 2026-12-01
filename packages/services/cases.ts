@@ -1,3 +1,4 @@
+import { learningSummary } from "./learning.ts";
 import { caseForwards } from "./forwards.ts";
 import { detectOrigin } from "../core/order-origin.ts";
 import { caseAmazonListingAccess, listCaseListingActions } from "./amazon-listings.ts";
@@ -193,7 +194,7 @@ export async function getCase(ctx: AppContext, actor: Actor, conversationId: str
     many(ctx.db, "SELECT id, direction, kind, from_address, from_name, to_addresses, reply_to, subject, body_text, headers, has_attachments, received_at, removed_remotely_at, outbox_id FROM messages WHERE workspace_id = $1 AND conversation_id = $2 ORDER BY received_at", [ws, conversationId]),
     many(ctx.db, "SELECT n.id, n.body, n.created_at, u.display_name AS author FROM internal_notes n JOIN users u ON u.id = n.author_user_id WHERE n.workspace_id = $1 AND n.conversation_id = $2 ORDER BY n.created_at", [ws, conversationId]),
     one(ctx.db, "SELECT id, status, references_tried, candidates, external_order_id, matched_by, linked_by, error, snapshot, retrieved_at, created_at FROM order_links WHERE workspace_id = $1 AND conversation_id = $2 AND is_current", [ws, conversationId]),
-    many(ctx.db, "SELECT id, version, status, intent, summary, body, cited_fact_ids, facts, missing_information, suggested_actions, risks, issues, generated_by, ai_model, prompt_version, decision, damage_assessment, document_ids, inbound_message_id, created_at, updated_at FROM drafts WHERE workspace_id = $1 AND conversation_id = $2 ORDER BY created_at DESC LIMIT 5", [ws, conversationId]),
+    many(ctx.db, "SELECT id, version, status, intent, summary, body, cited_fact_ids, facts, missing_information, suggested_actions, risks, issues, generated_by, ai_model, prompt_version, decision, damage_assessment, document_ids, inbound_message_id, cardinality(example_ids)::int AS example_count, created_at, updated_at FROM drafts WHERE workspace_id = $1 AND conversation_id = $2 ORDER BY created_at DESC LIMIT 5", [ws, conversationId]),
     many(ctx.db, "SELECT a.id, a.draft_id, a.draft_version, a.approved_at, a.expires_at, a.invalidated_at, a.invalidation_reason, coalesce(u.display_name, 'automatisch (' || a.auto_rule || ')') AS approved_by FROM approvals a LEFT JOIN users u ON u.id = a.approved_by WHERE a.workspace_id = $1 AND a.conversation_id = $2 ORDER BY a.approved_at DESC LIMIT 10", [ws, conversationId]),
     many(ctx.db, "SELECT id, draft_id, state, body, attempts, last_error, expected_recipient, dispatched_at, created_at, updated_at FROM outbox WHERE workspace_id = $1 AND conversation_id = $2 ORDER BY created_at DESC", [ws, conversationId]),
     many(ctx.db, "SELECT action, actor_type, details, created_at FROM audit_events WHERE workspace_id = $1 AND ((target_type = 'conversation' AND target_id = $2) OR target_id IN (SELECT id::text FROM drafts WHERE conversation_id = $3) OR target_id IN (SELECT id::text FROM outbox WHERE conversation_id = $3)) ORDER BY created_at DESC LIMIT 50", [ws, conversationId, conversationId]),
@@ -269,8 +270,8 @@ export async function getCase(ctx: AppContext, actor: Actor, conversationId: str
 }
 
 export type DraftJobState =
-  | { state: "writing"; decision: string | null; attempts: number; lastError: string | null; retryAt: Date | null }
-  | { state: "failed"; decision: string | null; error: string; at: Date }
+  | { state: "writing"; decision: string | null; auto: boolean; attempts: number; lastError: string | null; retryAt: Date | null }
+  | { state: "failed"; decision: string | null; auto: boolean; error: string; at: Date }
   | { state: "skipped"; decision: string | null; at: Date };
 
 /**
@@ -279,7 +280,7 @@ export type DraftJobState =
  * and when no new draft came out of it, so a click is never silent.
  */
 export async function draftJobState(ctx: AppContext, ws: string, conversationId: string, drafts: Array<{ created_at: Date }>): Promise<DraftJobState | null> {
-  const job = await one<{ status: string; payload: { decision?: string }; attempts: number; last_error: string | null; run_at: Date; created_at: Date; updated_at: Date }>(
+  const job = await one<{ status: string; payload: { decision?: string; auto?: boolean }; attempts: number; last_error: string | null; run_at: Date; created_at: Date; updated_at: Date }>(
     ctx.db,
     `SELECT status, payload, attempts, last_error, run_at, created_at, updated_at FROM jobs
       WHERE workspace_id = $1 AND type = 'case.draft' AND payload->>'conversationId' = $2
@@ -289,13 +290,15 @@ export async function draftJobState(ctx: AppContext, ws: string, conversationId:
   if (!job) return null;
   const decision = job.payload?.decision ?? null;
   if (job.status === "queued" || job.status === "running") {
-    return { state: "writing", decision, attempts: job.attempts, lastError: job.last_error, retryAt: job.last_error ? job.run_at : null };
+    return { state: "writing", decision, auto: job.payload?.auto === true, attempts: job.attempts, lastError: job.last_error, retryAt: job.last_error ? job.run_at : null };
   }
   // Only what happened after the newest draft matters; older outcomes are history.
   const newestDraft = drafts.reduce<number>((max, d) => Math.max(max, new Date(d.created_at).getTime()), 0);
   if (job.status === "failed" && job.updated_at.getTime() > newestDraft) {
-    return { state: "failed", decision, error: job.last_error ?? "Unbekannter Fehler.", at: job.updated_at };
+    return { state: "failed", decision, auto: job.payload?.auto === true, error: job.last_error ?? "Unbekannter Fehler.", at: job.updated_at };
   }
+  // A draft written ahead that was not needed (someone was faster) is no news for anyone.
+  if (job.payload?.auto && job.status === "done") return null;
   if (job.status === "done" && job.created_at.getTime() > newestDraft && Date.now() - job.updated_at.getTime() < 10 * 60_000) {
     return { state: "skipped", decision, at: job.updated_at };
   }
@@ -662,7 +665,7 @@ export async function assign(ctx: AppContext, actor: Actor, conversationId: stri
 export async function getSettings(ctx: AppContext, actor: Actor) {
   const ws = actor.workspaceId;
   const [workspace, accounts, connections, rules, routes, erp, categoryRules, jobs] = await Promise.all([
-    one(ctx.db, "SELECT id, name, reply_signature, reply_tone, default_language, allowed_link_prefixes, ai_enabled, auto_invoice, ai_secret_id IS NOT NULL AS has_ai_key, ai_key_hint, setup_confirmations, reply_deadlines, automations FROM workspaces WHERE id = $1", [ws]),
+    one(ctx.db, "SELECT id, name, reply_signature, reply_tone, default_language, allowed_link_prefixes, ai_enabled, auto_invoice, ai_secret_id IS NOT NULL AS has_ai_key, ai_key_hint, setup_confirmations, reply_deadlines, automations, pre_draft, learn_from_replies FROM workspaces WHERE id = $1", [ws]),
     many(ctx.db, "SELECT id, name, platform, order_scope_field, order_scope_value, paused FROM merchant_accounts WHERE workspace_id = $1 ORDER BY name", [ws]),
     many(ctx.db, "SELECT id, kind, display_name, config - 'clientState' - 'secretHint' - 'oauthStateHash' - 'oauthStateExpiresAt' - 'oauthStateUserId' AS config, secret_id IS NOT NULL AS has_secret, default_merchant_account_id, default_source_platform, send_enabled, paused, health, last_sync_at, last_error FROM channel_connections WHERE workspace_id = $1 ORDER BY display_name", [ws]),
     many(ctx.db, "SELECT r.id, r.connection_id, r.priority, r.match_type, r.pattern, r.source_platform, r.merchant_account_id, ma.name AS merchant_account_name FROM routing_rules r LEFT JOIN merchant_accounts ma ON ma.id = r.merchant_account_id WHERE r.workspace_id = $1 ORDER BY r.priority, r.pattern", [ws]),
@@ -671,6 +674,7 @@ export async function getSettings(ctx: AppContext, actor: Actor) {
     many(ctx.db, "SELECT id, match_type, pattern, category, hits, last_hit_at, created_at FROM category_rules WHERE workspace_id = $1 ORDER BY match_type DESC, pattern", [ws]),
     many(ctx.db, "SELECT type, status, count(*)::int AS count, max(last_error) AS last_error FROM jobs WHERE workspace_id = $1 AND (status IN ('queued','running','failed')) GROUP BY type, status ORDER BY type", [ws]),
   ]);
+  const learning = await learningSummary(ctx, actor);
   return {
     workspace,
     accounts,
@@ -680,6 +684,7 @@ export async function getSettings(ctx: AppContext, actor: Actor) {
     erp,
     categoryRules,
     jobs,
+    learning,
     catalog: CONNECTOR_CATALOG,
     ai: { provider: ctx.ai.id, model: ctx.ai.model, promptVersion: ctx.ai.promptVersion },
     sendMode: ctx.config.SEND_MODE,
@@ -740,7 +745,7 @@ export async function setSetupConfirmation(ctx: AppContext, actor: Actor, input:
   });
 }
 
-export async function updateWorkspaceSettings(ctx: AppContext, actor: Actor, input: { replySignature?: string; replyTone?: string; allowedLinkPrefixes?: string[]; aiEnabled?: boolean; autoInvoice?: "off" | "draft" | "send"; replyDeadlines?: unknown }): Promise<void> {
+export async function updateWorkspaceSettings(ctx: AppContext, actor: Actor, input: { replySignature?: string; replyTone?: string; allowedLinkPrefixes?: string[]; aiEnabled?: boolean; autoInvoice?: "off" | "draft" | "send"; replyDeadlines?: unknown; preDraft?: boolean; learnFromReplies?: boolean }): Promise<void> {
   requireRole(actor, ["owner"]);
   const deadlines = input.replyDeadlines === undefined ? null : normalizeDeadlines(input.replyDeadlines);
   if (input.replyDeadlines !== undefined && !deadlines) throw new ServiceError(400, "INVALID", `Antwortfristen sind ganze Stunden von 0 bis ${MAX_DEADLINE_HOURS} (0 = keine Frist).`);
@@ -751,9 +756,10 @@ export async function updateWorkspaceSettings(ctx: AppContext, actor: Actor, inp
       `UPDATE workspaces SET reply_signature = coalesce($2, reply_signature), reply_tone = coalesce($3, reply_tone),
          allowed_link_prefixes = coalesce($4, allowed_link_prefixes), ai_enabled = coalesce($5, ai_enabled), auto_invoice = coalesce($6, auto_invoice),
          auto_invoice_since = CASE WHEN $6::text IS NULL OR $6::text = auto_invoice THEN auto_invoice_since WHEN $6::text = 'off' THEN NULL ELSE now() END,
-         reply_deadlines = reply_deadlines || coalesce($7::jsonb, '{}'::jsonb) WHERE id = $1`,
-      [actor.workspaceId, input.replySignature ?? null, input.replyTone ?? null, prefixes ?? null, input.aiEnabled ?? null, input.autoInvoice ?? null, deadlines ? JSON.stringify(deadlines) : null],
+         reply_deadlines = reply_deadlines || coalesce($7::jsonb, '{}'::jsonb),
+         pre_draft = coalesce($8, pre_draft), learn_from_replies = coalesce($9, learn_from_replies) WHERE id = $1`,
+      [actor.workspaceId, input.replySignature ?? null, input.replyTone ?? null, prefixes ?? null, input.aiEnabled ?? null, input.autoInvoice ?? null, deadlines ? JSON.stringify(deadlines) : null, input.preDraft ?? null, input.learnFromReplies ?? null],
     );
-    await audit(tx, actor, "workspace.settings", "workspace", actor.workspaceId, { aiEnabled: input.aiEnabled, autoInvoice: input.autoInvoice, replyDeadlines: deadlines ?? undefined });
+    await audit(tx, actor, "workspace.settings", "workspace", actor.workspaceId, { aiEnabled: input.aiEnabled, autoInvoice: input.autoInvoice, replyDeadlines: deadlines ?? undefined, preDraft: input.preDraft, learnFromReplies: input.learnFromReplies });
   });
 }
