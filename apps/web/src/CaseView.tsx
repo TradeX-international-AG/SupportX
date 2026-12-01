@@ -10,6 +10,7 @@ import { trackingHref } from "../../../packages/core/tracking.ts";
 import { deadlineState } from "../../../packages/core/deadline.ts";
 import { formatKg, weightChecks, WEIGHT_SOURCE_NOTE } from "../../../packages/core/weight-check.ts";
 import { buildTimeline } from "../../../packages/core/timeline.ts";
+import { parsePercent, percentLabel, percentOfTotal } from "../../../packages/core/refund-percent.ts";
 import { ParcelTrackingCard } from "./DhlTracking.tsx";
 import { ReturnLabelCard } from "./DhlReturns.tsx";
 import { MarketplaceOrderCard } from "./MarketplaceOrder.tsx";
@@ -843,8 +844,11 @@ function Outcome({ data, canEdit, onSave, onAddToRefunds }: { data: CaseData; ca
   const [amount, setAmount] = useState(savedAmount);
   const isRefund = c.outcome === "refund" || c.outcome === "partial_refund";
   const savedNote = c.outcome_note ?? "";
+  // A percent below 100 makes it a partial refund, 100 % a full one (saved with the button).
+  const [pickedPct, setPickedPct] = useState<number | null>(null);
+  const targetOutcome = isRefund && pickedPct !== null ? (pickedPct < 100 ? "partial_refund" : "refund") : c.outcome;
   // Note and amount are saved together with the button (or Enter), not on leaving a field.
-  const dirty = note !== savedNote || (isRefund && amount.trim() !== savedAmount);
+  const dirty = note !== savedNote || (isRefund && amount.trim() !== savedAmount) || targetOutcome !== c.outcome;
   const sent = data.outbox.find((o) => o.state === "provider_accepted" || o.state === "confirmed");
   const full = fullAmount(data);
   const isFull = c.outcome === "refund" && full !== null && savedAmount === full.text;
@@ -866,10 +870,17 @@ function Outcome({ data, canEdit, onSave, onAddToRefunds }: { data: CaseData; ca
         ) : data.orderLink?.status === "unique" ? <p className="small muted">Bestellsumme noch nicht abgerufen: „Neu aus weclapp abrufen“ holt sie, dann gibt es hier „Voller Betrag erstattet“.</p> : null
       )}
       {c.outcome && (
-        <form className="outcome-details" onSubmit={(e) => { e.preventDefault(); if (dirty) onSave(c.outcome, note, isRefund ? amount.trim() || null : undefined); }}>
+        <form className="outcome-details" onSubmit={(e) => { e.preventDefault(); if (dirty) { onSave(targetOutcome, note, isRefund ? amount.trim() || null : undefined); setPickedPct(null); } }}>
+          {isRefund && canEdit && full && (
+            <PercentRefund total={full.total} amount={amount} onPick={(text, pct) => {
+              setAmount(text);
+              setPickedPct(pct);
+              if (!note.trim() || /^\d+(,\d+)? % vom Bestellwert$/.test(note.trim())) setNote(`${percentLabel(pct)} % vom Bestellwert`);
+            }} />
+          )}
           {isRefund && (
             <label className="stack small refund-amount-field">Erstatteter Betrag in €
-              <input inputMode="decimal" placeholder="z. B. 12,50" value={amount} disabled={!canEdit} onChange={(e) => setAmount(e.target.value)} />
+              <input inputMode="decimal" placeholder="z. B. 12,50" value={amount} disabled={!canEdit} onChange={(e) => { setAmount(e.target.value); setPickedPct(null); }} />
             </label>
           )}
           <label className="stack small">{isRefund ? "Vermerk" : "Notiz"}
@@ -879,7 +890,7 @@ function Outcome({ data, canEdit, onSave, onAddToRefunds }: { data: CaseData; ca
             <div className="row wrap">
               <button type="submit" className={dirty ? "primary small" : "small"} disabled={!dirty}>Speichern</button>
               {dirty
-                ? <><span className="small warn-text">Noch nicht gespeichert.</span><button type="button" className="link small" onClick={() => { setNote(savedNote); setAmount(savedAmount); }}>Verwerfen</button></>
+                ? <><span className="small warn-text">Noch nicht gespeichert.</span><button type="button" className="link small" onClick={() => { setNote(savedNote); setAmount(savedAmount); setPickedPct(null); }}>Verwerfen</button></>
                 : <span className="small muted">Gespeichert.</span>}
             </div>
           )}
@@ -892,11 +903,35 @@ function Outcome({ data, canEdit, onSave, onAddToRefunds }: { data: CaseData; ca
 }
 
 /** Order total from weclapp for "Voller Betrag erstattet": "24,24" for the field, "24,24 €" to show. */
-function fullAmount(data: CaseData): { text: string; label: string } | null {
+function fullAmount(data: CaseData): { text: string; label: string; total: number } | null {
   const order = data.orderLink?.status === "unique" ? data.orderLink.snapshot : null;
   const total = order?.grossAmount;
   if (typeof total !== "number" || !(total > 0)) return null;
-  return { text: total.toFixed(2).replace(".", ","), label: formatMoney(total, order?.currency) };
+  return { text: total.toFixed(2).replace(".", ","), label: formatMoney(total, order?.currency), total };
+}
+
+const QUICK_PERCENTS = [25, 50] as const;
+
+/** "25 %", "50 %" and a free percent field: fill the amount with that share of the weclapp order total. */
+function PercentRefund({ total, amount, onPick }: { total: number; amount: string; onPick: (amountText: string, percent: number) => void }) {
+  const [custom, setCustom] = useState("");
+  const customPct = parsePercent(custom);
+  const pick = (pct: number) => { const text = percentOfTotal(total, pct); if (text) onPick(text, pct); };
+  return (
+    <div className="row wrap percent-refund" role="group" aria-label="Erstattung in Prozent der Bestellsumme">
+      <span className="small muted">Prozent der Bestellsumme:</span>
+      {QUICK_PERCENTS.map((p) => {
+        const active = amount.trim() === percentOfTotal(total, p) && !custom.trim();
+        return <button type="button" key={p} className={active ? "chip active small" : "chip small"} aria-pressed={active} onClick={() => { setCustom(""); pick(p); }}>{p} %</button>;
+      })}
+      <label className="row small pct-field">
+        <input className={`pct-input${custom.trim() && customPct === null ? " invalid" : ""}`} inputMode="decimal" placeholder="z. B. 30" aria-label="Eigener Prozentsatz" value={custom}
+          onChange={(e) => { setCustom(e.target.value); const pct = parsePercent(e.target.value); if (pct !== null) pick(pct); }} />
+        <span>%</span>
+      </label>
+      {custom.trim() && customPct !== null && <span className="small muted">= {percentOfTotal(total, customPct)} €</span>}
+    </div>
+  );
 }
 
 /** Amount a person entered for this case's refund, as "12,50" (empty when none). */
@@ -942,6 +977,13 @@ function CloseCase({ data, openQuestion, hasDraft, onClose, onCancel }: { data: 
           <label className="field"><span>Betrag in €</span><input inputMode="decimal" placeholder="z. B. 12,50" value={amount} onChange={(e) => setAmount(e.target.value)} autoFocus /></label>
           {full && <button type="button" className="small" onClick={() => { setOutcome("refund"); setAmount(full.text); }}>Voller Betrag ({full.label})</button>}
         </div>
+      )}
+      {isRefund && full && (
+        <PercentRefund total={full.total} amount={amount} onPick={(text, pct) => {
+          setAmount(text);
+          setOutcome(pct < 100 ? "partial_refund" : "refund");
+          if (!note.trim() || /^\d+(,\d+)? % vom Bestellwert$/.test(note.trim())) setNote(`${percentLabel(pct)} % vom Bestellwert`);
+        }} />
       )}
       {outcome && (
         <label className="field close-case-note"><span>{isRefund ? "Vermerk" : "Vermerk (optional)"}</span><textarea rows={3} placeholder={isRefund ? "z. B. 25 % für fehlende Packung, keine Retoure" : "z. B. Ersatz mit DHL verschickt, Kunde informiert"} value={note} onChange={(e) => setNote(e.target.value)} /></label>

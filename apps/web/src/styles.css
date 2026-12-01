@@ -392,6 +392,9 @@ button.pattern-choice code { font-family: var(--mono); font-size: 12px; color: v
 .resolve-at { margin: 6px 0 0; max-width: 34em; }
 .refund-items { display: flex; flex-direction: column; gap: 10px; } .refund-item { border-top: 1px solid var(--line, #e5e5e5); padding-top: 8px; } .refund-item input { width: 8em; } input.invalid { border-color: var(--bad); }
 .pct-input { width: 5em; }
+.percent-refund { align-items: center; gap: 6px; margin: 0 0 2px; }
+.percent-refund .pct-field { align-items: center; gap: 4px; margin: 0; }
+.percent-refund .pct-input { width: 7em; }
 
 /* Activity indicator: while a reply is being written (decision buttons). */
 .spinner { display: inline-block; width: 0.9em; height: 0.9em; border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; vertical-align: -0.12em; margin-right: 0.5em; animation: spin 0.8s linear infinite; }
