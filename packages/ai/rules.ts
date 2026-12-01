@@ -25,6 +25,8 @@ export class RulesProvider implements AiProvider {
     };
     const lines: string[] = ["Guten Tag,", ""];
     const unique = input.orderStatus === "unique";
+    // Photos the customer already sent: never ask for them again.
+    const hasPhotos = (input.customerImages?.length ?? 0) > 0;
 
     if (risks.includes("health")) {
       lines.push("vielen Dank für Ihre Nachricht. Ihre Frage geben wir an unser fachlich qualifiziertes Team weiter, das sich bei Ihnen meldet.");
@@ -57,13 +59,21 @@ export class RulesProvider implements AiProvider {
         lines.push("Laut unserem System umfasst Ihre Bestellung:");
         items.forEach((f) => lines.push(`- ${f.text.replace(/^Position \d+: /, "").replace(/, davon laut ERP versendet: \d+/, "")}`));
       }
-      lines.push("Sollten Sie dennoch etwas anderes erhalten haben, senden Sie uns gern ein Foto des Artikels und des Versandetiketts. Dann sehen wir uns das noch einmal genau an.");
+      lines.push(hasPhotos
+        ? "Vielen Dank für Ihre Fotos. Wir sehen sie uns noch einmal genau an und melden uns bei Ihnen."
+        : "Sollten Sie dennoch etwas anderes erhalten haben, senden Sie uns gern ein Foto des Artikels und des Versandetiketts. Dann sehen wir uns das noch einmal genau an.");
     } else if (input.decision === "ask_customer") {
       fact("order");
-      lines.push("vielen Dank für Ihre Nachricht. Damit wir Ihnen schnell weiterhelfen können, senden Sie uns bitte ein Foto des erhaltenen Artikels und des Versandetiketts.");
-      lines.push("Sobald wir die Fotos haben, melden wir uns mit einer Lösung bei Ihnen.");
+      if (hasPhotos) {
+        lines.push("vielen Dank für Ihre Nachricht und Ihre Fotos. Damit wir Ihnen schnell weiterhelfen können, schreiben Sie uns bitte noch kurz, welcher Artikel betroffen ist und wie viele Stück.");
+        lines.push("Sobald wir das wissen, melden wir uns mit einer Lösung bei Ihnen.");
+        missing.push("Betroffener Artikel und Stückzahl");
+      } else {
+        lines.push("vielen Dank für Ihre Nachricht. Damit wir Ihnen schnell weiterhelfen können, senden Sie uns bitte ein Foto des erhaltenen Artikels und des Versandetiketts.");
+        lines.push("Sobald wir die Fotos haben, melden wir uns mit einer Lösung bei Ihnen.");
+        missing.push("Fotos des Kunden");
+      }
       actions.push("ask_customer");
-      missing.push("Fotos des Kunden");
     } else if (intent === "parcel_status") {
       lines.push("vielen Dank für Ihre Nachricht. Zu Ihrer Bestellung liegen uns folgende Informationen vor:");
       fact("order");
@@ -97,11 +107,16 @@ export class RulesProvider implements AiProvider {
         lines.push("Laut unserem System umfasst Ihre Bestellung:");
         items.forEach((f) => lines.push(`- ${f.text.replace(/^Position \d+: /, "").replace(/, davon laut ERP versendet: \d+/, "")}`));
       }
-      lines.push(intent === "wrong_item"
-        ? "Bitte senden Sie uns ein Foto des erhaltenen Artikels und des Versandetiketts. Danach prüfen wir die nächsten Schritte und melden uns bei Ihnen."
-        : "Bitte senden Sie uns Fotos der beschädigten Ware und der Verpackung. Danach prüfen wir die nächsten Schritte und melden uns bei Ihnen.");
-      actions.push("ask_customer", "propose_replacement");
-      missing.push("Fotos des Kunden");
+      if (hasPhotos) {
+        lines.push("Vielen Dank für Ihre Fotos. Wir prüfen die nächsten Schritte und melden uns bei Ihnen.");
+        actions.push(intent === "wrong_item" ? "propose_replacement" : "propose_refund");
+      } else {
+        lines.push(intent === "wrong_item"
+          ? "Bitte senden Sie uns ein Foto des erhaltenen Artikels und des Versandetiketts. Danach prüfen wir die nächsten Schritte und melden uns bei Ihnen."
+          : "Bitte senden Sie uns Fotos der beschädigten Ware und der Verpackung. Danach prüfen wir die nächsten Schritte und melden uns bei Ihnen.");
+        actions.push("ask_customer", "propose_replacement");
+        missing.push("Fotos des Kunden");
+      }
     } else if (intent === "return_request") {
       fact("order");
       lines.push("vielen Dank für Ihre Nachricht. Wir haben Ihren Rücksendewunsch erhalten und prüfen ihn.");

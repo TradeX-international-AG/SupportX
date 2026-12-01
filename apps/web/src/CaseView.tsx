@@ -33,6 +33,7 @@ interface Fact { id: string; text: string; source: string; observedAt?: string }
 interface Draft {
   id: string; version: number; status: string; intent: string; summary: string; body: string;
   cited_fact_ids: string[]; facts: Fact[]; missing_information: string[]; suggested_actions: string[]; risks: string[];
+  damage_assessment?: { finding: string; refundPercent: number | null; photos?: number } | null;
   issues: Issue[]; decision: string | null; document_ids?: string[]; generated_by: string; ai_model: string | null; prompt_version: string | null; created_at: string; updated_at: string;
 }
 interface Parcel { id?: string; trackingId?: string; trackingUrl?: string; carrierId?: string; source: string; weightKg?: number }
@@ -1413,6 +1414,12 @@ function DraftEditor(props: {
           {blocking.map((i, n) => <li key={`b${n}`} className="error">Blockiert: {i.message}</li>)}
           {warnings.map((i, n) => <li key={`w${n}`} className="warn-text">Hinweis: {i.message}</li>)}
         </ul>
+      )}
+      {draft.damage_assessment && (
+        <div className="damage-assessment small">
+          <strong>KI-Einschätzung {draft.damage_assessment.photos === 1 ? "des Kundenfotos" : "der Kundenfotos"}:</strong> {draft.damage_assessment.finding}
+          {draft.damage_assessment.refundPercent !== null && <> · <strong>Vorschlag: {draft.damage_assessment.refundPercent} % Teilerstattung</strong> <span className="muted">(im Text als Angebot, nichts wird automatisch erstattet)</span></>}
+        </div>
       )}
       {draft.missing_information.length > 0 && <p className="small"><strong>Fehlende Angaben:</strong> {draft.missing_information.join("; ")}</p>}
       {draft.suggested_actions.filter((a) => a !== "none").length > 0 && (

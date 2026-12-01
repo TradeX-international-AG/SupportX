@@ -49,6 +49,16 @@ describe("ClaudeProvider", () => {
     assert.match(String(req.headers["anthropic-beta"]), /server-side-fallback/);
   });
 
+  it("sends the customer's photos as image blocks before the case text and keeps the damage estimate", async () => {
+    next = { stop_reason: "end_turn", text: JSON.stringify({ intent: "damaged_item", language: "de", summary: "s", replyText: "Guten Tag", citedFactIds: [], missingInformation: [], suggestedActions: ["propose_refund"], risks: [], damageAssessment: { finding: "1 von 3 Dosen offen", refundPercent: 20 } }) };
+    const proposal = await provider().propose({ ...input, customerImages: [{ name: "image.jpg", contentType: "image/jpeg", data: Buffer.from("jpg") }, { name: "gross.jpg", contentType: "image/jpeg" }] });
+    assert.deepEqual(proposal.damageAssessment, { finding: "1 von 3 Dosen offen", refundPercent: 20 });
+    const content = (requests.at(-1)!.body.messages as Array<{ content: Array<{ type: string; source?: { data: string; media_type: string }; text?: string }> }>)[0]!.content;
+    assert.equal(content.length, 2, "one image (the one without data is only named) and the text");
+    assert.deepEqual([content[0]!.type, content[0]!.source!.media_type, content[0]!.source!.data], ["image", "image/jpeg", Buffer.from("jpg").toString("base64")]);
+    assert.match(content[1]!.text!, /<customer_images count="2" attached_above="1">/);
+  });
+
   it("rejects output that does not match the schema", async () => {
     next = { stop_reason: "end_turn", text: JSON.stringify({ intent: "refund_now", replyText: "x" }) };
     await assert.rejects(provider().propose(input), AiProviderError);

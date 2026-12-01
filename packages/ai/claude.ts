@@ -32,6 +32,7 @@ export class ClaudeProvider implements AiProvider {
   readonly id = "claude";
   readonly model: string;
   readonly promptVersion = PROMPT_VERSION;
+  readonly vision = true;
   readonly #client: Anthropic;
   readonly #config: ClaudeConfig;
 
@@ -50,7 +51,7 @@ export class ClaudeProvider implements AiProvider {
         thinking: { type: "adaptive" },
         output_config: { effort: this.#config.effort, format: { type: "json_schema", schema: proposalJsonSchema } },
         system: SYSTEM_PROMPT,
-        messages: [{ role: "user", content: renderCaseInput(input) }],
+        messages: [{ role: "user", content: caseContent(input) }],
         ...(this.#config.refusalFallback === "default"
           ? { betas: ["server-side-fallback-2026-07-01"], fallbacks: "default" as const }
           : {}),
@@ -91,6 +92,22 @@ export class ClaudeProvider implements AiProvider {
     if (!text) throw new AiProviderError("Claude hat keinen Text geliefert.", true);
     return text;
   }
+}
+
+const IMAGE_TYPES = new Set(["image/jpeg", "image/png", "image/gif", "image/webp"]);
+
+/** Customer photos first (as the API recommends), then the case text that refers to them. */
+function caseContent(input: ProposalInput) {
+  const images = (input.customerImages ?? []).filter((i) => i.data && IMAGE_TYPES.has(i.contentType));
+  const text = renderCaseInput(input);
+  if (images.length === 0) return text;
+  return [
+    ...images.map((i) => ({
+      type: "image" as const,
+      source: { type: "base64" as const, media_type: i.contentType as "image/jpeg" | "image/png" | "image/gif" | "image/webp", data: i.data!.toString("base64") },
+    })),
+    { type: "text" as const, text },
+  ];
 }
 
 function providerError(error: unknown): AiProviderError {

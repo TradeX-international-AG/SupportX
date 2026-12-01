@@ -16,6 +16,7 @@ export interface DraftIssue {
     | "DELIVERY_PROMISE"
     | "ORDER_NOT_CONFIRMED"
     | "HEALTH_REVIEW"
+    | "PHOTO_ALREADY_SENT"
     | "RECIPIENT_IN_TEXT"
     | "FILES_NOT_SUPPORTED"
     | "PLACEHOLDER_OPEN"

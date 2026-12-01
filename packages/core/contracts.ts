@@ -402,6 +402,25 @@ export interface ProposalInput {
   decision?: ReplyDecision;
   /** Plausibility hints (e.g. pack size the customer names is not in the order). */
   hints?: ReadonlyArray<string>;
+  /**
+   * Photos the customer attached in this conversation. `data` is only loaded for
+   * providers that can look at images; the count alone stops "send us a photo".
+   */
+  customerImages?: ReadonlyArray<CustomerImage>;
+}
+
+export interface CustomerImage {
+  name: string;
+  contentType: string;
+  data?: Buffer;
+}
+
+/** What the model saw on the customer's photos; a proposal for the reviewer, never an action. */
+export interface DamageAssessment {
+  /** Short German description of what is damaged and how much of the order is affected. */
+  finding: string;
+  /** Suggested partial refund in percent of the goods value of the order; null when the photos do not allow an estimate. */
+  refundPercent: number | null;
 }
 
 export type ReplyDecision = "customer_right" | "customer_wrong" | "ask_customer" | "wrap_up";
@@ -424,12 +443,16 @@ export interface Proposal {
   missingInformation: ReadonlyArray<string>;
   suggestedActions: ReadonlyArray<SuggestedAction>;
   risks: ReadonlyArray<CaseRisk>;
+  /** Only when the customer's photos were inspected. */
+  damageAssessment?: DamageAssessment | null;
 }
 
 export interface AiProvider {
   readonly id: string;
   readonly model: string;
   readonly promptVersion: string;
+  /** Provider can look at customer photos (images are downloaded only then). */
+  readonly vision?: boolean;
   propose(input: ProposalInput): Promise<Proposal>;
   /** Rewrite a person's text friendly and customer-oriented; only providers with a language model offer it. */
   polish?(input: PolishInput): Promise<string>;

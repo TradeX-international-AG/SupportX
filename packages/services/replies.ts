@@ -16,6 +16,7 @@ import { many, one, withTx, type Queryable, type Tx } from "../storage/db.ts";
 import { audit } from "./audit.ts";
 import { channelFor, loadChannelConnection } from "./connections.ts";
 import { attachToNewDraft, outboxAttachments, supersedeOpenDrafts } from "./documents.ts";
+import { customerImagesForDraft } from "./attachments.ts";
 import { actorId, requireRole, ServiceError, type Actor, type AppContext } from "./context.ts";
 import { enqueue } from "./jobs.ts";
 
@@ -100,6 +101,13 @@ export async function generateDraft(ctx: AppContext, workspaceId: string, conver
     [workspaceId, conversationId],
   );
   const messages = history.reverse().map((m) => ({ direction: m.direction, text: m.direction === "inbound" ? newestEmailText(m.body_text) : m.body_text.slice(0, 3000), at: m.received_at.toISOString() }));
+
+  // The workspace's own Claude key wins over the installation's provider.
+  // Automations always use the fixed templates: no AI, no cost.
+  const provider: AiProvider = opts.rulesOnly ? new RulesProvider() : await providerFor(ctx, ws, workspaceId);
+  // Photos the customer already sent: a model that can see them judges the damage;
+  // otherwise the count alone keeps the draft from asking for photos again.
+  const photos = await customerImagesForDraft(ctx, workspaceId, conversationId, { download: provider.vision === true && decision !== "wrap_up" });
   const input: ProposalInput = {
     messages,
     facts,
@@ -109,17 +117,19 @@ export async function generateDraft(ctx: AppContext, workspaceId: string, conver
     tone: ws.reply_tone,
     signature: ws.reply_signature,
     decision,
-    hints: [...titleHintsFor(order, [...history].find((m) => m.direction === "inbound")?.body_text ?? ""), ...(order ? weightHints(order) : [])],
+    hints: [
+      ...titleHintsFor(order, [...history].find((m) => m.direction === "inbound")?.body_text ?? ""),
+      ...(order ? weightHints(order) : []),
+      ...(photos.images.some((i) => i.data) && order ? goodsValueHints(order) : []),
+    ],
+    customerImages: photos.images,
   };
 
-  // The workspace's own Claude key wins over the installation's provider.
-  // Automations always use the fixed templates: no AI, no cost.
-  const provider = opts.rulesOnly ? new RulesProvider() : await providerFor(ctx, ws, workspaceId);
   let proposal: Proposal;
   let generatedBy = provider.id;
   let model: string | null = provider.model;
   let promptVersion = provider.promptVersion;
-  let providerNote: string | null = null;
+  let providerNote: string | null = photos.note;
   try {
     proposal = await provider.propose(input);
   } catch (error) {
@@ -130,7 +140,7 @@ export async function generateDraft(ctx: AppContext, workspaceId: string, conver
     generatedBy = fallback.id;
     model = fallback.model;
     promptVersion = fallback.promptVersion;
-    providerNote = `KI-Entwurf fehlgeschlagen: ${(error as Error).message}`;
+    providerNote = [photos.note, `KI-Entwurf fehlgeschlagen: ${(error as Error).message}`].filter(Boolean).join(" ");
   }
 
   const latestInbound = [...messages].reverse().find((m) => m.direction === "inbound")?.text ?? "";
@@ -144,6 +154,11 @@ export async function generateDraft(ctx: AppContext, workspaceId: string, conver
     allowedLinkPrefixes: ws.allowed_link_prefixes,
     sourcePlatform: conv.source_platform,
   });
+  if (photos.images.length > 0 && asksForPhoto(proposal.replyText)) {
+    issues.push({ severity: "warn", code: "PHOTO_ALREADY_SENT", message: `Der Kunde hat schon ${photos.images.length === 1 ? "ein Foto" : `${photos.images.length} Fotos`} geschickt, der Text bittet trotzdem um ein Foto.` });
+  }
+  // Only a model that actually saw the photos may suggest a refund share.
+  const damage = proposal.damageAssessment && photos.images.some((i) => i.data) ? proposal.damageAssessment : null;
   if (risks.includes("health")) {
     issues.push({ severity: "warn", code: "HEALTH_REVIEW", message: "Gesundheitsbezogene Anfrage: bitte durch fachlich qualifiziertes Personal prüfen lassen." });
   }
@@ -156,13 +171,13 @@ export async function generateDraft(ctx: AppContext, workspaceId: string, conver
     const draft = await one<{ id: string }>(
       tx,
       `INSERT INTO drafts (workspace_id, conversation_id, based_on_conversation_version, inbound_message_id, order_link_id, intent, summary, body,
-         cited_fact_ids, facts, missing_information, suggested_actions, risks, issues, generated_by, ai_model, prompt_version, decision)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18) RETURNING id`,
+         cited_fact_ids, facts, missing_information, suggested_actions, risks, issues, generated_by, ai_model, prompt_version, decision, damage_assessment)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19) RETURNING id`,
       [
         workspaceId, conversationId, locked.version, locked.latest_inbound_message_id, linkId, proposal.intent,
         [proposal.summary, providerNote].filter(Boolean).join(" "), proposal.replyText, [...proposal.citedFactIds],
         JSON.stringify(facts), JSON.stringify(proposal.missingInformation), JSON.stringify(proposal.suggestedActions), risks,
-        JSON.stringify(issues), generatedBy, model, promptVersion, decision ?? null,
+        JSON.stringify(issues), generatedBy, model, promptVersion, decision ?? null, damage ? JSON.stringify({ ...damage, photos: photos.images.filter((i) => i.data).length }) : null,
       ],
     );
     await attachToNewDraft(tx, workspaceId, conversationId, draft!.id, { previous: previousFiles });
@@ -172,6 +187,19 @@ export async function generateDraft(ctx: AppContext, workspaceId: string, conver
     await audit(tx, { type: "system", workspaceId }, "draft.generated", "draft", draft!.id, { provider: generatedBy, model, intent: proposal.intent, blocking: hasBlockingIssue(issues) });
     return draft!.id;
   });
+}
+
+/** Asking for a photo or picture ("senden Sie uns ein Foto", "send us a picture"). */
+export function asksForPhoto(text: string): boolean {
+  return /\b(foto|fotos|bild|bilder|photo|photos|picture|pictures)\b[^.!?\n]{0,80}\b(senden|schicken|zusenden|zukommen|mailen|send|share)\b|\b(senden|schicken|send|share)\b[^.!?\n]{0,60}\b(foto|fotos|bild|bilder|photo|photos|picture|pictures)\b/i.test(text);
+}
+
+/** Goods value per order line, so the model can weigh a refund share; never a fact to quote. */
+export function goodsValueHints(order: OrderRecord): string[] {
+  const lines = order.lines.filter((l) => !l.parentLineId && typeof l.grossAmount === "number");
+  if (lines.length === 0) return [];
+  const eur = (n: number) => n.toFixed(2).replace(".", ",");
+  return [`Warenwerte laut ERP, nur zur Gewichtung des Prozentsatzes (keinen Betrag nennen): ${lines.map((l) => `${l.quantity} × ${l.title} = ${eur(l.grossAmount!)}`).join("; ")}.`];
 }
 
 async function loadDraft(q: Queryable, workspaceId: string, draftId: string, lock = false): Promise<DraftRow> {
