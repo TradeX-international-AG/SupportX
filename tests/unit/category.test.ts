@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { OWN_COPY_REASON, SYSTEM_NOTICE_REASON, categorizeMail, systemNoticeOf } from "../../packages/core/category.ts";
-import { isOrderNotice } from "../../packages/core/order-notice.ts";
+import { isOrderNotice, isSystemMail, systemMailLabel } from "../../packages/core/order-notice.ts";
+import { systemMailOf } from "../../packages/core/category.ts";
 
 const mail = (over: Partial<Parameters<typeof categorizeMail>[0]> = {}) => ({
   from: { address: "kunde@example.invalid" }, subject: "Frage", bodyText: "Hallo", headers: {}, hasOrderReference: false, ...over,
@@ -56,14 +57,14 @@ describe("own copies from Amazon", () => {
 });
 
 describe("marketplace system notices", () => {
-  it("files seller notices from the bare amazon domain as info, despite order number and refund words", () => {
+  it("files seller notices from the bare amazon domain as system mails, despite order number and refund words", () => {
     for (const [address, subject] of [
       ["donotreply@amazon.com", "Dein SAFE-T-Antrag 10000-20000-3000000 wurde für die Bestellung 302-0000000-0000001 eingereicht"],
       ["seller-notification@amazon.de", "Benachrichtigung zur Rücksendegenehmigung für die Bestellung 302-0000000-0000002"],
       ["seller-notification@amazon.de", "9.99 EUR Rückerstattung veranlasst – Bestellung 302-0000000-0000003"],
     ] as const) {
       const d = categorizeMail(mail({ from: { address }, subject, bodyText: "Wir haben eine Rückerstattung veranlasst. Rücksendung: ja", hasOrderReference: true }));
-      assert.equal(d.category, "info", subject);
+      assert.equal(d.category, "system", subject);
       assert.equal(d.reason, SYSTEM_NOTICE_REASON);
     }
   });
@@ -104,5 +105,54 @@ describe("order notifications next to advertising", () => {
   });
   it("never moves a customer request", () => {
     assert.ok(!isOrderNotice({ category: "support", subject: "Neue Bestellung kommt nicht an", category_reason: null }));
+  });
+});
+
+describe("system mails", () => {
+  it("files sync and import errors of connected systems as system mails, whoever sends them", () => {
+    for (const subject of [
+      "Fehler bei KAUFLAND Bestand Synchronisation",
+      "Synchronisation fehlgeschlagen: Otto Preise",
+      "Import fehlgeschlagen (Artikel)",
+      "Error: feed upload failed",
+      "Warnung beim Bestandsabgleich",
+    ]) {
+      const d = categorizeMail(mail({ from: { address: "info@wawi.example.invalid" }, subject, hasOrderReference: true }));
+      assert.equal(d.category, "system", subject);
+      assert.equal(d.reason, "Fehlermeldung eines Systems");
+    }
+  });
+
+  it("files order notifications from an automatic sender as system mails", () => {
+    const d = categorizeMail(mail({ from: { address: "noreply@marktplatz.example.invalid" }, subject: "Neuer Auftrag auf dem Demo Marktplatz: 1AB2CD", hasOrderReference: true }));
+    assert.equal(d.category, "system");
+    assert.equal(categorizeMail(mail({ from: { address: "shop@example.invalid" }, subject: "Bestellung #1001 aufgegeben", headers: { "auto-submitted": "auto-generated" } })).category, "system");
+  });
+
+  it("files bounces from the mail server as system mails", () => {
+    assert.equal(categorizeMail(mail({ from: { address: "MAILER-DAEMON@mail.example.invalid" }, subject: "Unzustellbar: Ihre Bestellung 4711" })).category, "system");
+  });
+
+  it("keeps customers who write about an order a request", () => {
+    assert.equal(categorizeMail(mail({ subject: "Neue Bestellung kommt nicht an", hasOrderReference: true })).category, "support");
+    assert.equal(categorizeMail(mail({ from: { address: "noreply@shop.example.invalid" }, subject: "Neue Bestellung - wo ist mein Paket?" })).category, "support");
+    assert.equal(systemMailOf({ from: { address: "kunde@example.invalid" }, subject: "Fehler in meiner Bestellung", headers: {} }), null);
+    assert.equal(systemMailOf({ from: { address: "kunde@example.invalid" }, subject: "Papier fehlt, Fehler bei der Lieferung", headers: {} }), null);
+  });
+
+  it("lets an operator rule sort as system mail and win over the detection", () => {
+    const rules = [
+      { matchType: "subject_pattern" as const, pattern: "Neuer Auftrag auf dem DocMorris Marktplatz: *", category: "system" as const },
+      { matchType: "from_domain" as const, pattern: "wawi.example.invalid", category: "support" as const },
+    ];
+    assert.equal(categorizeMail(mail({ subject: "Neuer Auftrag auf dem DocMorris Marktplatz: 1PH5BD" }), rules).category, "system");
+    assert.equal(categorizeMail(mail({ from: { address: "a@wawi.example.invalid" }, subject: "Fehler bei KAUFLAND Bestand Synchronisation" }), rules).category, "support");
+  });
+
+  it("labels system mails by kind", () => {
+    assert.ok(isSystemMail({ category: "system", subject: "irgendwas", category_reason: null }));
+    assert.equal(systemMailLabel("Neuer Auftrag auf dem DocMorris Marktplatz: 1PH5BD"), "Auftragsbenachrichtigung");
+    assert.equal(systemMailLabel("Fehler bei KAUFLAND Bestand Synchronisation"), "Fehlermeldung eines Systems");
+    assert.equal(systemMailLabel("Hinweis"), "Systemmail");
   });
 });

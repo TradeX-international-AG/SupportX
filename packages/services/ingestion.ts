@@ -17,7 +17,7 @@ interface ConversationRow {
   id: string;
   version: number;
   order_references: OrderReference[];
-  category: "support" | "info";
+  category: "support" | "info" | "system";
   category_source: "auto" | "rule" | "person";
 }
 
@@ -233,7 +233,7 @@ export async function ingestMessage(tx: Tx, connection: ChannelConnectionRow, ru
       await tx.query("UPDATE category_rules SET hits = hits + 1, last_hit_at = now() WHERE workspace_id = $1 AND id = $2", [ws, decision.ruleId]);
     }
     // Once a thread is a request, a later newsletter-looking mail in it does not demote it.
-    if (decision.category === "support" || conversation.category === "info" || conversation.version <= 1) {
+    if (decision.category === "support" || conversation.category !== "support" || conversation.version <= 1) {
       category = decision.category;
       await tx.query("UPDATE conversations SET category = $3, category_source = $4, category_reason = $5 WHERE workspace_id = $1 AND id = $2", [ws, conversation.id, decision.category, decision.source, decision.reason.slice(0, 500)]);
     }
@@ -326,10 +326,10 @@ export async function recategorizeAutoCases(db: Queryable): Promise<{ checked: n
       rulesByWs.get(r.workspace_id),
     );
     await db.query("UPDATE conversations SET category = $3, category_source = $4, category_reason = $5 WHERE workspace_id = $1 AND id = $2", [r.workspace_id, r.id, d.category, d.source, d.reason.slice(0, 500)]);
-    if (d.category === "info") {
+    if (d.category !== "support") {
       info++;
       await db.query("UPDATE drafts SET status = 'superseded', updated_at = now() WHERE workspace_id = $1 AND conversation_id = $2 AND status IN ('proposed','edited')", [r.workspace_id, r.id]);
-      await db.query("UPDATE approvals SET invalidated_at = now(), invalidation_reason = 'als Werbung/Info eingeordnet' WHERE workspace_id = $1 AND conversation_id = $2 AND invalidated_at IS NULL", [r.workspace_id, r.id]);
+      await db.query("UPDATE approvals SET invalidated_at = now(), invalidation_reason = 'als Werbung/Info oder Systemmail eingeordnet' WHERE workspace_id = $1 AND conversation_id = $2 AND invalidated_at IS NULL", [r.workspace_id, r.id]);
     }
   }
   return { checked: rows.length, info };

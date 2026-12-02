@@ -1,14 +1,16 @@
 import type { MessageAddress } from "./contracts.ts";
 import { matchesSubjectPattern } from "./subject-pattern.ts";
-import { SYSTEM_NOTICE_REASON } from "./order-notice.ts";
+import { SYSTEM_NOTICE_REASON, isBounceSubject, isOrderNoticeSubject, isSystemErrorSubject } from "./order-notice.ts";
 
 /**
- * Is a new mail a customer request, or information/advertising (newsletters,
- * marketplace promotions, partner announcements)? Only "support" mails become
- * cases with order matching and a reply draft. The decision is explainable and
- * a person can always overrule it.
+ * Is a new mail a customer request, advertising (newsletters, marketplace
+ * promotions, partner announcements) or a system mail (order notifications,
+ * sync errors, bounces, marketplace notices to the seller)? Only "support" mails
+ * become cases with order matching and a reply draft. The decision is explainable
+ * and a person can always overrule it.
  */
-export type MailCategory = "support" | "info";
+export type MailCategory = "support" | "info" | "system";
+export const MAIL_CATEGORIES: ReadonlyArray<MailCategory> = ["support", "info", "system"];
 
 export interface CategoryRule {
   id?: string;
@@ -37,6 +39,8 @@ interface CategoryInput {
 const BULK_SENDER = /^(newsletter|news|marketing|promo(tion)?s?|kampagne|campaign|mailing|info-?mail|partner(-?news)?|no-?reply-?marketing)\b/i;
 const PARTNER_SALUTATION = /\b(liebe[rs]? (marketplace-?|marktplatz-?|vertriebs-?|handels-?)?partner(in(nen)?)?|sehr geehrte[rs]? (marketplace-?|marktplatz-?)?partner|dear (marketplace |valued )?(partner|seller|merchant)s?|hallo (liebe )?partner)\b/i;
 const PROMO_WORDS = /\b(newsletter|webinar|voucher-?aktion\w*|rabattaktion\w*|aktionszeitraum|promotion(s)?|kampagne\w*|campaign\w*|jetzt (für [^.]{0,40})?anmelden|sign up now|register now|black friday|cyber monday|singles day|prime day|sale\b|deals? of the|top brands|in demand on our marketplace|nicht mehr erhalten|vom newsletter abmelden|unsubscribe|abbestellen)\b/i;
+/** Sender accounts that only machines write from. */
+const MACHINE_SENDER = /^(no-?reply|do-?not-?reply|donotreply|notifications?|notify|benachrichtigung(en)?|system|alerts?|monitoring|cron|robot|mailer-daemon|postmaster)([._+-]|$)/i;
 const CUSTOMER_WORDS = /\b(meine bestellung|meiner bestellung|mein paket|meine lieferung|ich habe (bestellt|gekauft)|wann kommt|nicht (erhalten|angekommen)|retour\w*|rücksend\w*|erstatt\w*|reklamation|beschädigt|falsche[rn]? artikel|my order|my parcel|i ordered|where is my)\b/i;
 
 function domainOf(address: string): string {
@@ -69,12 +73,12 @@ export function ownCopyText(body: string): string {
 /**
  * Automatic notices a marketplace sends to the seller itself (Seller Central: return
  * authorisations, refunds issued, SAFE-T claims filed, …). Nobody waits for an answer,
- * so they are information with no deadline. They still name the order and show up in
+ * so they are system mails with no deadline. They still name the order and show up in
  * the history of the customer's case for that order.
  *
  * Amazon relays buyer mails from <id>@marketplace.amazon.<tld>; its own system mails
  * come from the bare amazon.<tld> domain, so the two never mix. Other senders are set
- * up by the operator with a sender rule ("immer Werbung/Info").
+ * up by the operator with a rule ("immer Systemmail") or found by systemMailOf.
  */
 export { SYSTEM_NOTICE_REASON };
 const SYSTEM_SENDERS: ReadonlyArray<{ platform: string; domain: RegExp }> = [
@@ -89,6 +93,23 @@ export function systemNoticeOf(input: { from: MessageAddress; subject: string })
   const sender = SYSTEM_SENDERS.find((s) => s.domain.test(domain));
   if (!sender || CLAIM_AGAINST_US.test(input.subject)) return null;
   return sender.platform;
+}
+
+/**
+ * System mails a shop, ERP or marketplace sends by itself: sync or import errors
+ * ("Fehler bei KAUFLAND Bestand Synchronisation"), bounces, and order notifications
+ * ("Neuer Auftrag auf dem … Marktplatz") from an automatic sender. Returns the reason, or null.
+ * An order subject alone is not enough: a customer may write "Neue Bestellung kommt nicht an".
+ */
+export function systemMailOf(input: { from: MessageAddress; subject: string; headers: Readonly<Record<string, string>> }): string | null {
+  if (CUSTOMER_WORDS.test(input.subject)) return null;
+  const local = input.from.address.toLowerCase().split("@")[0] ?? "";
+  const autoSubmitted = /^auto-/i.test(input.headers["auto-submitted"] ?? "");
+  const machine = MACHINE_SENDER.test(local) || autoSubmitted;
+  if (isSystemErrorSubject(input.subject)) return "Fehlermeldung eines Systems";
+  if (isBounceSubject(input.subject) && (machine || /mailer-daemon|postmaster/i.test(local))) return "Unzustellbar-Meldung";
+  if (isOrderNoticeSubject(input.subject) && machine) return "Automatische Auftragsbenachrichtigung";
+  return null;
 }
 
 const RULE_ORDER: Record<CategoryRule["matchType"], number> = { from_address: 0, subject_pattern: 1, from_domain: 2 };
@@ -106,7 +127,9 @@ export function categorizeMail(input: CategoryInput, rules: ReadonlyArray<Catego
   // Amazon mails us a copy of every message we send to a buyer: our own words, not a request.
   if (OWN_COPY.test(`${input.subject}\n${input.bodyText.slice(0, 2000)}`)) return { category: "info", source: "auto", reason: OWN_COPY_REASON };
   // Seller notices name an order and words like "Rückerstattung", yet nobody asked anything.
-  if (systemNoticeOf(input)) return { category: "info", source: "auto", reason: SYSTEM_NOTICE_REASON };
+  if (systemNoticeOf(input)) return { category: "system", source: "auto", reason: SYSTEM_NOTICE_REASON };
+  const system = systemMailOf(input);
+  if (system) return { category: "system", source: "auto", reason: system };
 
   const reasons: string[] = [];
   let score = 0;

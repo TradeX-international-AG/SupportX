@@ -24,7 +24,7 @@ import type { RefundDue } from "../../../packages/core/refund-due.ts";
 import { formatMoney, type ReturnCheck } from "../../../packages/core/return-check.ts";
 import { formatAmount, type RefundListItem } from "../../../packages/core/refund-list.ts";
 import type { MarketplaceResolve } from "../../../packages/core/marketplace-resolve.ts";
-import { isOrderNotice } from "../../../packages/core/order-notice.ts";
+import { isSystemMail, systemMailLabel } from "../../../packages/core/order-notice.ts";
 import { detectOrigin, type OrderOrigin } from "../../../packages/core/order-origin.ts";
 
 type Role = "owner" | "agent" | "viewer";
@@ -62,7 +62,7 @@ const TONE_CLASS: Record<ReturnSummary["tone"], string> = { good: "ok", warn: "w
 const returnsOf = (order: OrderSnapshot) => returnSummary(order);
 interface CaseData {
   linkTargets?: { erp_base_url: string | null; mirakl_base_url: string | null; mirakl_base_urls?: Record<string, string> | null } | null;
-  conversation: Rec & { topic: string | null; topic_source: string | null; waiting_since: string | null; reply_hours: number | null; snooze_until: string | null; outcome: string | null; outcome_note: string | null; outcome_at: string | null; id: string; subject: string; status: string; category: "support" | "info"; category_reason: string | null; customer_address: string | null; source_platform: string; order_match_status: string; merchant_account_id: string | null; merchant_account_name: string | null; connection_name: string; assignee_user_id: string | null; last_error: string | null; order_references: string[] };
+  conversation: Rec & { topic: string | null; topic_source: string | null; waiting_since: string | null; reply_hours: number | null; snooze_until: string | null; outcome: string | null; outcome_note: string | null; outcome_at: string | null; id: string; subject: string; status: string; category: MailCategory; category_reason: string | null; customer_address: string | null; source_platform: string; order_match_status: string; merchant_account_id: string | null; merchant_account_name: string | null; connection_name: string; assignee_user_id: string | null; last_error: string | null; order_references: string[] };
   messages: Array<{ id: string; direction: string; kind: string; outbox_id?: string | null; from_address: string; from_name: string | null; reply_to: Array<{ address: string; name?: string }> | null; subject: string; body_text: string; received_at: string; has_attachments: boolean; removed_remotely_at: string | null }>;
   /** Forwards of mails of this case, sent by a person. */
   forwards?: ForwardRow[];
@@ -209,10 +209,10 @@ export function CaseView({ workspaceId, caseId, role, onChanged, onOpenCase }: {
   const due = deadlineState(c.waiting_since, c.reply_hours);
   const origin = caseOrigin(data);
   const sender = data.messages.find((m) => m.direction === "inbound")?.from_address ?? c.customer_address ?? "";
-  const setCategory = (category: "support" | "info", remember: Remember, pattern?: string) =>
+  const setCategory = (category: MailCategory, remember: Remember, pattern?: string) =>
     act(() => api("POST", `${base}/cases/${caseId}/category`, { category, remember, pattern }), (result) => {
       const moved = (result as { moved?: number }).moved ?? 0;
-      const done = category === "info" ? "Als Werbung/Info eingeordnet." : "Als Kundenanfrage eingeordnet. Die Bestellung wird gesucht.";
+      const done = category === "info" ? "Als Werbung/Info eingeordnet." : category === "system" ? "Als Systemmail eingeordnet." : "Als Kundenanfrage eingeordnet. Die Bestellung wird gesucht.";
       if (remember !== "subject") return done;
       return `${done} Regel gespeichert, gilt auch für neue Mails${moved ? `; ${moved} weitere ${moved === 1 ? "Fall" : "Fälle"} umsortiert` : ""}.`;
     });
@@ -343,7 +343,7 @@ export function CaseView({ workspaceId, caseId, role, onChanged, onOpenCase }: {
       {error && <p className="notice bad">{error}</p>}
       {notice && <p className="notice ok">{notice}</p>}
       {c.last_error && <p className="notice bad">Letzter Fehler: {c.last_error}</p>}
-      {c.category === "info" && <CategoryBar category={c.category} reason={c.category_reason} sender={sender} subject={c.subject} base={base} canEdit={canEdit} onSet={setCategory} />}
+      {c.category !== "support" && <CategoryBar category={c.category} reason={c.category_reason} sender={sender} subject={c.subject} base={base} canEdit={canEdit} onSet={setCategory} />}
 
       {c.category !== "support" ? messages : (
       <div className="case-layout">
@@ -1701,14 +1701,18 @@ function NoteForm({ onSubmit }: { onSubmit: (body: string) => void }) {
 
 type Remember = "none" | "address" | "domain" | "subject";
 
+type MailCategory = "support" | "info" | "system";
+const CATEGORY_LABEL: Record<MailCategory, string> = { support: "Kundenanfrage", info: "Werbung/Info", system: "Systemmail" };
+
 function CategoryBar({ category, reason, sender, subject, base, canEdit, onSet }: {
-  category: "support" | "info"; reason: string | null; sender: string; subject: string; base: string; canEdit: boolean;
-  onSet: (category: "support" | "info", remember: Remember, pattern?: string) => void;
+  category: MailCategory; reason: string | null; sender: string; subject: string; base: string; canEdit: boolean;
+  onSet: (category: MailCategory, remember: Remember, pattern?: string) => void;
 }) {
-  const [asking, setAsking] = useState<false | "choose" | "subject">(false);
+  const [asking, setAsking] = useState<false | "pick" | "choose" | "subject">(false);
+  const [target, setTarget] = useState<MailCategory>(category === "support" ? "info" : "support");
   const domain = sender.includes("@") ? sender.slice(sender.lastIndexOf("@") + 1) : "";
-  const target = category === "info" ? "support" : "info";
   const close = () => setAsking(false);
+  const start = (t: MailCategory) => { setTarget(t); setAsking("choose"); };
   const choices = asking === "subject" ? (
     <SubjectRuleEditor subject={subject} target={target} base={base} onCancel={close} onSave={(pattern) => { close(); onSet(target, "subject", pattern); }} />
   ) : (
@@ -1720,24 +1724,43 @@ function CategoryBar({ category, reason, sender, subject, base, canEdit, onSet }
       <button className="link" onClick={close}>Abbrechen</button>
     </div>
   );
-  if (category === "info") {
+  const heading = target === "support" ? "Als Kundenanfrage behandeln:" : target === "system" ? "Als Systemmail einordnen, ohne Antwort:" : "Als Werbung/Info einordnen, ohne Antwort:";
+  if (category !== "support") {
+    const other: MailCategory = category === "info" ? "system" : "info";
+    const label = isSystemMail({ category, subject, category_reason: reason }) ? systemMailLabel(subject) : "Werbung oder Info";
     return (
-      <div className="notice info-bar">
-        <div><strong>{isOrderNotice({ category, subject, category_reason: reason }) ? "Auftragsbenachrichtigung" : "Werbung oder Info"}</strong>, kein Antwortentwurf.{reason ? <span className="muted"> Erkannt an: {reason}.</span> : null}</div>
-        {canEdit && (asking ? <><div className="small">Als Kundenanfrage behandeln:</div>{choices}</> : <button onClick={() => setAsking("choose")}>Ist eine Kundenanfrage</button>)}
+      <div className={`notice info-bar${asking === "subject" ? " wide" : ""}`}>
+        <div><strong>{label}</strong>, kein Antwortentwurf.{reason ? <span className="muted"> Erkannt an: {reason}.</span> : null}</div>
+        {canEdit && (asking ? <><div className="small">{heading}</div>{choices}</> : (
+          <div className="row wrap">
+            <button onClick={() => start("support")}>Ist eine Kundenanfrage</button>
+            <button className="ghost" onClick={() => start(other)}>Ist {other === "system" ? "eine Systemmail" : "Werbung"}</button>
+          </div>
+        ))}
       </div>
     );
   }
   if (!canEdit) return null;
+  if (asking === "pick") {
+    return (
+      <div className="notice info-bar"><div className="small">Keine Kundenanfrage, sondern:</div>
+        <div className="row wrap">
+          <button onClick={() => start("info")}>Werbung oder Info</button>
+          <button onClick={() => start("system")}>Systemmail</button>
+          <button className="link" onClick={close}>Abbrechen</button>
+        </div>
+      </div>
+    );
+  }
   return asking ? (
-    <div className={`notice info-bar${asking === "subject" ? " wide" : ""}`}><div className="small">Als Werbung/Info einordnen, ohne Antwort:</div>{choices}</div>
+    <div className={`notice info-bar${asking === "subject" ? " wide" : ""}`}><div className="small">{heading}</div>{choices}</div>
   ) : (
-    <button className="ghost" onClick={() => setAsking("choose")} title="Als Werbung oder Info einordnen, ohne Antwort">Keine Kundenanfrage</button>
+    <button className="ghost" onClick={() => setAsking("pick")} title="Als Werbung, Info oder Systemmail einordnen, ohne Antwort">Keine Kundenanfrage</button>
   );
 }
 
 /** Shows the proposed pattern itself and how many cases it would catch, so a person can judge it before opening the editor. */
-function SubjectPatternButton({ subject, target, base, onClick }: { subject: string; target: "support" | "info"; base: string; onClick: () => void }) {
+function SubjectPatternButton({ subject, target, base, onClick }: { subject: string; target: MailCategory; base: string; onClick: () => void }) {
   const pattern = subjectPattern(subject);
   const [preview, setPreview] = useState<PatternPreview | null>(null);
   useEffect(() => {
@@ -1758,11 +1781,11 @@ function SubjectPatternButton({ subject, target, base, onClick }: { subject: str
 
 const checkPatternText = (raw: string): string => { const c = checkSubjectPattern(raw); return c.ok ? c.pattern : raw; };
 
-interface PatternPreview { pattern: string; valid: boolean; error?: string; matching: number; moving: number; examples: Array<{ id: string; subject: string; category: "support" | "info" }> }
+interface PatternPreview { pattern: string; valid: boolean; error?: string; matching: number; moving: number; examples: Array<{ id: string; subject: string; category: MailCategory }> }
 
 /** Proposes the subject with amounts and numbers as "*", lets the person edit it and shows what it would catch. */
 function SubjectRuleEditor({ subject, target, base, onSave, onCancel }: {
-  subject: string; target: "support" | "info"; base: string; onSave: (pattern: string) => void; onCancel: () => void;
+  subject: string; target: MailCategory; base: string; onSave: (pattern: string) => void; onCancel: () => void;
 }) {
   const [pattern, setPattern] = useState(() => subjectPattern(subject));
   const [preview, setPreview] = useState<PatternPreview | null>(null);
@@ -1777,7 +1800,7 @@ function SubjectRuleEditor({ subject, target, base, onSave, onCancel }: {
     return () => { stale = true; clearTimeout(timer); };
   }, [base, pattern, target]);
   const current = preview && preview.pattern === checkPatternText(pattern) ? preview : null;
-  const label = target === "info" ? "Werbung/Info" : "Kundenanfrage";
+  const label = CATEGORY_LABEL[target];
   return (
     <div className="subject-rule">
       <label className="field"><span>Betreff-Muster (* steht für Beträge, Nummern und andere wechselnde Teile)</span>

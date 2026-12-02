@@ -15,8 +15,8 @@ import { aiWriter, sendBlockers, titleHintsFor } from "./replies.ts";
 import { listCaseFiles, REPLY_FILES } from "./documents.ts";
 import { invoiceSummary } from "./invoices.ts";
 import { marketplaceResolve } from "../core/marketplace-resolve.ts";
-import { OWN_COPY_REASON, SYSTEM_NOTICE_REASON, ownCopyText, ruleReason } from "../core/category.ts";
-import { ORDER_NOTICE_SQL } from "../core/order-notice.ts";
+import { MAIL_CATEGORIES, OWN_COPY_REASON, SYSTEM_NOTICE_REASON, ownCopyText, ruleReason, type CategoryRule, type MailCategory } from "../core/category.ts";
+import { SYSTEM_MAIL_SQL } from "../core/order-notice.ts";
 import { checkSubjectPattern, matchesSubjectPattern } from "../core/subject-pattern.ts";
 import type { Queryable } from "../storage/db.ts";
 import type { ChannelKind } from "./connections.ts";
@@ -58,11 +58,11 @@ const WAITING_SINCE = `CASE WHEN c.status = 'open' AND c.category = 'support' TH
          '-infinity'::timestamptz)
   ) END`;
 /**
- * "Auftragsbenachrichtigungen" and "Werbung & Infos": only what is not done yet.
+ * "Systemmails" and "Werbung & Infos": only what is not done yet.
  * "Alle erledigt" closes them; a new mail in the same thread opens the case again.
  */
-const ORDERS_OPEN = `c.status <> 'closed' AND ${ORDER_NOTICE_SQL}`;
-const INFO_OPEN = `c.status <> 'closed' AND c.category = 'info' AND NOT ${ORDER_NOTICE_SQL}`;
+const ORDERS_OPEN = `c.status <> 'closed' AND ${SYSTEM_MAIL_SQL}`;
+const INFO_OPEN = `c.status <> 'closed' AND c.category = 'info' AND NOT ${SYSTEM_MAIL_SQL}`;
 const REPLY_HOURS = "nullif((w.reply_deadlines->>c.source_platform)::int, 0)";
 /** Others who had the case open in the last 45 seconds (heartbeat every 15). */
 const PRESENCE_WINDOW = "interval '45 seconds'";
@@ -353,7 +353,7 @@ export async function caseCounts(ctx: AppContext, actor: Actor) {
   return { ...counts!, urgent };
 }
 
-type Category = "support" | "info";
+type Category = MailCategory;
 type Remember = "none" | "address" | "domain" | "subject";
 
 interface PatternCandidate { id: string; subject: string; category: Category; movable: boolean }
@@ -400,8 +400,8 @@ async function moveCase(tx: Queryable, workspaceId: string, conversationId: stri
     `UPDATE conversations SET category = $3, category_source = $4, category_reason = $5, version = version + 1, updated_at = now() WHERE workspace_id = $1 AND id = $2`,
     [workspaceId, conversationId, category, source, reason.slice(0, 500)],
   );
-  if (category === "info") {
-    await tx.query("UPDATE approvals SET invalidated_at = now(), invalidation_reason = 'als Werbung/Info eingeordnet' WHERE workspace_id = $1 AND conversation_id = $2 AND invalidated_at IS NULL", [workspaceId, conversationId]);
+  if (category !== "support") {
+    await tx.query("UPDATE approvals SET invalidated_at = now(), invalidation_reason = 'als Werbung/Info oder Systemmail eingeordnet' WHERE workspace_id = $1 AND conversation_id = $2 AND invalidated_at IS NULL", [workspaceId, conversationId]);
     await tx.query("UPDATE drafts SET status = 'superseded', updated_at = now() WHERE workspace_id = $1 AND conversation_id = $2 AND status IN ('proposed','edited')", [workspaceId, conversationId]);
   } else if (previous !== "support") {
     await enqueue(tx, { workspaceId, type: "case.enrich", payload: { conversationId }, dedupeKey: `case.enrich:${conversationId}` });
@@ -409,7 +409,7 @@ async function moveCase(tx: Queryable, workspaceId: string, conversationId: stri
 }
 
 /**
- * A person decides: customer request or information/advertising. Optionally remembered
+ * A person decides: customer request, advertising or system mail. Optionally remembered
  * for the sender's address or domain, or for a subject pattern, so future mails are
  * sorted the same way. A subject rule also re-sorts existing cases with that pattern
  * (not those a person decided or that were already answered).
@@ -422,7 +422,7 @@ export async function setCaseCategory(
 ): Promise<{ moved: number }> {
   requireRole(actor, ["owner", "agent"]);
   assertId(conversationId);
-  if (!["support", "info"].includes(input.category)) throw new ServiceError(400, "INVALID", "Ungültige Einordnung.");
+  if (!MAIL_CATEGORIES.includes(input.category)) throw new ServiceError(400, "INVALID", "Ungültige Einordnung.");
   let subjectPattern: string | null = null;
   if (input.remember === "subject") {
     const checked = checkSubjectPattern(input.pattern ?? "");
@@ -462,6 +462,35 @@ export async function setCaseCategory(
     }
     await audit(tx, actor, "conversation.categorized", "conversation", conversationId, { category: input.category, remember: input.remember ?? "none", ...(subjectPattern ? { pattern: subjectPattern, moved } : {}) });
     return { moved };
+  });
+}
+
+/**
+ * The owner changes what a saved rule sorts as ("immer als" in the settings). Cases the
+ * rule sorted before move along, unless a person decided them or they were answered.
+ */
+export async function setCategoryRuleCategory(ctx: AppContext, actor: Actor, ruleId: string, category: Category): Promise<{ moved: number }> {
+  requireRole(actor, ["owner"]);
+  assertId(ruleId);
+  if (!MAIL_CATEGORIES.includes(category)) throw new ServiceError(400, "INVALID", "Ungültige Einordnung.");
+  return withTx(ctx.db, async (tx) => {
+    const rule = await one<{ id: string; match_type: CategoryRule["matchType"]; pattern: string; category: Category }>(
+      tx, "SELECT id, match_type, pattern, category FROM category_rules WHERE workspace_id = $1 AND id = $2 FOR UPDATE", [actor.workspaceId, ruleId]);
+    if (!rule) throw new ServiceError(404, "NOT_FOUND", "Regel nicht gefunden.");
+    if (rule.category === category) return { moved: 0 };
+    await tx.query("UPDATE category_rules SET category = $3 WHERE workspace_id = $1 AND id = $2", [actor.workspaceId, ruleId, category]);
+    const reason = ruleReason({ matchType: rule.match_type, pattern: rule.pattern });
+    const cases = await many<{ id: string; category: Category }>(
+      tx,
+      `SELECT c.id, c.category FROM conversations c
+        WHERE c.workspace_id = $1 AND c.category_source = 'rule' AND c.category_reason = $2 AND c.category <> $3
+          AND NOT EXISTS (SELECT 1 FROM outbox o WHERE o.workspace_id = c.workspace_id AND o.conversation_id = c.id)
+        FOR UPDATE`,
+      [actor.workspaceId, reason, category],
+    );
+    for (const c of cases) await moveCase(tx, actor.workspaceId, c.id, category, "rule", reason, c.category);
+    await audit(tx, actor, "category_rule.changed", "category_rule", ruleId, { from: rule.category, to: category, moved: cases.length });
+    return { moved: cases.length };
   });
 }
 
@@ -511,13 +540,13 @@ export async function setStatus(ctx: AppContext, actor: Actor, conversationId: s
 }
 
 /**
- * "Alle erledigt" in "Werbung & Infos" or "Auftragsbenachrichtigungen": every case of
+ * "Alle erledigt" in "Werbung & Infos" or "Systemmails": every case of
  * that tab that is not done yet. Only what had arrived when the list was shown
  * (`upTo`), so a mail that came in meanwhile is not closed unseen.
  */
 export async function closeAllInTab(ctx: AppContext, actor: Actor, filter: "info" | "orders", upTo: string): Promise<number> {
   requireRole(actor, ["owner", "agent"]);
-  if (filter !== "info" && filter !== "orders") throw new ServiceError(400, "INVALID", "Nur für Werbung & Infos und Auftragsbenachrichtigungen.");
+  if (filter !== "info" && filter !== "orders") throw new ServiceError(400, "INVALID", "Nur für Werbung & Infos und Systemmails.");
   const until = new Date(upTo);
   if (Number.isNaN(until.getTime())) throw new ServiceError(400, "INVALID", "Ungültiger Zeitpunkt.");
   const where = filter === "info" ? INFO_OPEN : ORDERS_OPEN;

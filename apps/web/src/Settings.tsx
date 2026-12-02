@@ -13,6 +13,9 @@ import { ALL_PLATFORMS } from "../../../packages/core/marketplaces.ts";
 import { OttoApiSection } from "./OttoApi.tsx";
 import { API_MARKETS, isMiraklMarket, MAIL_MARKETS, marketConnections, marketSetup, microsoftSetup, plentySetup, weclappSetup, erpSetups, type ChannelSetup, type StepAction } from "./setup-steps.ts";
 
+type RuleCategory = "support" | "info" | "system";
+const RULE_CATEGORY_LABEL: Record<RuleCategory, string> = { info: "Werbung/Info", system: "Systemmail", support: "Kundenanfrage" };
+
 type Role = "owner" | "agent" | "viewer";
 interface Account { id: string; name: string; platform: string; order_scope_field: string; order_scope_value: string; paused: boolean }
 type ChannelKind = "microsoft_graph" | "ebay_messages" | "kaufland_tickets" | "mirakl_inbox";
@@ -33,7 +36,7 @@ interface SettingsData {
   learning?: { total: number; edited: number; byTopic: Array<{ topic: string; count: number }> };
   accounts: Account[]; connections: Connection[]; rules: Rule[]; routes: Route[];
   erp: null | { provider?: "weclapp" | "plentymarkets"; username?: string | null; base_url: string; search_fields: string[]; has_secret: boolean; status: string; last_checked_at: string | null; last_error: string | null; credit_notes_enabled?: boolean };
-  categoryRules: Array<{ id: string; match_type: string; pattern: string; category: "support" | "info"; hits: number; last_hit_at: string | null }>;
+  categoryRules: Array<{ id: string; match_type: string; pattern: string; category: RuleCategory; hits: number; last_hit_at: string | null }>;
   jobs: Array<{ type: string; status: string; count: number; last_error: string | null }>;
   catalog: Descriptor[]; ai: { provider: string; model: string; promptVersion: string }; sendMode: string; demoMode: boolean; ebayOperatorApp?: boolean;
 }
@@ -251,15 +254,25 @@ export function Settings({ workspaceId, role }: { workspaceId: string; role: Rol
         </section>
       )}
       <section className="card">
-        <h3>Werbung erkennen</h3>
-        <p className="muted">Newsletter, Aktionen und Partner-Infos erkennt SupportX selbst und legt sie unter „Werbung &amp; Infos“ ab, ohne Antwortentwurf. Liegt es einmal daneben, im Fall umschalten und dabei „Alle mit diesem Betreff-Muster“ oder „Alle von …“ wählen. Das merkt sich SupportX hier. Im Betreff-Muster steht * für Beträge, Nummern und andere wechselnde Teile.</p>
+        <h3>Werbung und Systemmails erkennen</h3>
+        <p className="muted">Newsletter, Aktionen und Partner-Infos legt SupportX unter „Werbung &amp; Infos“ ab. Automatische Mails von Marktplätzen, Shops und angebundenen Systemen (neue Aufträge, Fehler beim Abgleich, unzustellbare Mails) kommen unter „Systemmails“. Beide bekommen keinen Antwortentwurf. Liegt es einmal daneben, im Fall umschalten und dabei „Alle mit diesem Betreff-Muster“ oder „Alle von …“ wählen. Das merkt sich SupportX hier, und unter „immer als“ lässt sich jede Regel umstellen. Im Betreff-Muster steht * für Beträge, Nummern und andere wechselnde Teile.</p>
         {data.categoryRules.length === 0 ? <p className="small muted">Noch keine eigenen Regeln.</p> : (
           <table>
             <thead><tr><th>Betreff oder Absender</th><th>immer als</th><th>Treffer</th><th /></tr></thead>
             <tbody>{data.categoryRules.map((r) => (
               <tr key={r.id}>
                 <td>{r.match_type === "subject_pattern" ? <><span className="small muted">Betreff </span><code>{r.pattern}</code></> : <code>{r.match_type === "from_domain" ? `@${r.pattern}` : r.pattern}</code>}</td>
-                <td>{r.category === "info" ? "Werbung/Info" : "Kundenanfrage"}</td>
+                <td>{owner ? (
+                  <select value={r.category} aria-label="immer als" onChange={(e) => {
+                    const category = e.target.value as RuleCategory;
+                    void act(() => api<{ moved: number }>("PUT", `${base}/category-rules/${r.id}`, { category }), (res) => {
+                      const moved = (res as { moved: number }).moved;
+                      return `Regel gilt jetzt als ${RULE_CATEGORY_LABEL[category]}${moved ? `; ${moved} ${moved === 1 ? "Fall" : "Fälle"} umsortiert` : ""}.`;
+                    });
+                  }}>
+                    {(Object.keys(RULE_CATEGORY_LABEL) as RuleCategory[]).map((k) => <option key={k} value={k}>{RULE_CATEGORY_LABEL[k]}</option>)}
+                  </select>
+                ) : RULE_CATEGORY_LABEL[r.category]}</td>
                 <td title={r.last_hit_at ? `zuletzt ${fmtDate(r.last_hit_at)}` : "noch kein Treffer"}>{r.hits ?? 0}</td>
                 <td>{owner && <button className="link" onClick={() => act(() => api("DELETE", `${base}/category-rules/${r.id}`), () => "Regel entfernt.")}>entfernen</button>}</td>
               </tr>

@@ -18,13 +18,13 @@ const REFUND_BODY = `Sehr geehrte(r) Testhändler,\nWir haben eine Rückerstattu
 const category = async (id: string) => (await one<{ category: string; category_reason: string | null }>(h!.ctx.db, "SELECT category, category_reason FROM conversations WHERE id = $1", [id]))!;
 
 describe("marketplace system notices", () => {
-  it("are filed as info on arrival: no deadline, no draft, not under Anfragen", async () => {
+  it("are filed as system mails on arrival: no deadline, no draft, not under Anfragen", async () => {
     h = await createHarness();
     const s = await seedWorkspace(h);
     h.graph.addInbound({ from: "seller-notification@amazon.de", subject: REFUND, body: REFUND_BODY, conversationId: "notice-1" });
     await syncAndDrain(h, s);
     const conv = await caseByThread(h, s, "notice-1");
-    assert.equal((await category(conv.id)).category, "info");
+    assert.equal((await category(conv.id)).category, "system");
     assert.equal(await one(h.ctx.db, "SELECT 1 FROM drafts WHERE conversation_id = $1", [conv.id]), null);
     const open = await listCases(h.ctx, s.agent, "open");
     assert.ok(!open.some((r) => (r as { id: string }).id === conv.id));

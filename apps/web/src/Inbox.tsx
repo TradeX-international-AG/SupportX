@@ -5,7 +5,7 @@ import { CaseView } from "./CaseView.tsx";
 import { FetchStatus } from "./FetchStatus.tsx";
 import { PlatformIcon } from "./PlatformIcon.tsx";
 import { deadlineState } from "../../../packages/core/deadline.ts";
-import { isOrderNotice } from "../../../packages/core/order-notice.ts";
+import { isSystemMail, systemMailLabel } from "../../../packages/core/order-notice.ts";
 
 type Role = "owner" | "agent" | "viewer";
 
@@ -13,7 +13,7 @@ interface CaseRow {
   id: string;
   subject: string;
   status: string;
-  category: "support" | "info";
+  category: "support" | "info" | "system";
   category_reason: string | null;
   source_platform: string;
   /** Sales channel of the order when it differs from the way the enquiry came in (e.g. "DocMorris" for an e-mail). */
@@ -45,7 +45,7 @@ const FILTERS = [
   { id: "needs_attention", label: "Klärung nötig", count: "needs_attention" },
   { id: "waiting", label: "Wartet", count: null },
   { id: "closed", label: "Erledigt", count: null },
-  { id: "orders", label: "Auftragsbenachrichtigungen", count: "orders" },
+  { id: "orders", label: "Systemmails", count: "orders" },
   { id: "info", label: "Werbung & Infos", count: "info" },
   { id: "all", label: "Alle", count: null },
 ] as const;
@@ -53,7 +53,7 @@ type Counts = { open: number; needs_attention: number; orders: number; info: num
 
 /** One short line saying where the case stands, instead of a row of badges. */
 function caseState(c: CaseRow): { text: string; tone: "ok" | "warn" | "bad" | "muted" } {
-  if (c.category === "info") return { text: c.category_reason ? `Erkannt: ${c.category_reason}` : isOrderNotice(c) ? "Auftragsbenachrichtigung" : "Werbung oder Info", tone: "muted" };
+  if (c.category !== "support") return { text: c.category_reason ? `Erkannt: ${c.category_reason}` : isSystemMail(c) ? systemMailLabel(c.subject) : "Werbung oder Info", tone: "muted" };
   if (c.last_error) return { text: "Fehler, bitte ansehen", tone: "bad" };
   if (c.outbox_state === "delivery_uncertain" || c.outbox_state === "failed") return { text: OUTBOX_LABEL[c.outbox_state] ?? c.outbox_state, tone: "bad" };
   if (c.outbox_state && c.outbox_state !== "suppressed") return { text: `Antwort ${OUTBOX_LABEL[c.outbox_state] ?? c.outbox_state}`, tone: "ok" };
@@ -110,13 +110,13 @@ export function Inbox({ workspaceId, role, openCase }: { workspaceId: string; ro
       setError((err as Error).message);
     }
   }, [workspaceId, filter, query, topic]);
-  // "Alle erledigt" in "Werbung & Infos" and "Auftragsbenachrichtigungen".
+  // "Alle erledigt" in "Werbung & Infos" and "Systemmails".
   const [closing, setClosing] = useState(false);
   const [closedNote, setClosedNote] = useState<string | null>(null);
   useEffect(() => setClosedNote(null), [filter]);
   const closeAll = async (tab: "info" | "orders") => {
     const total = counts?.[tab] ?? cases.length;
-    const name = tab === "info" ? "Werbung & Infos" : "Auftragsbenachrichtigungen";
+    const name = tab === "info" ? "Werbung & Infos" : "Systemmails";
     if (!window.confirm(`Alle ${total === 1 ? "1 Fall" : `${total} Fälle`} unter „${name}“ auf Erledigt setzen?\n\nSie verschwinden aus dieser Liste und bleiben unter „Alle“ und in der Suche. Kommt im selben Verlauf eine neue Mail, ist der Fall wieder offen.`)) return;
     // Only what was in the list: a mail that arrived meanwhile stays.
     const upTo = cases.reduce((m, c) => (c.last_message_at && c.last_message_at > m ? c.last_message_at : m), "1970-01-01T00:00:00.000Z");
@@ -199,7 +199,7 @@ export function Inbox({ workspaceId, role, openCase }: { workspaceId: string; ro
         </div>
         <FetchStatus workspaceId={workspaceId} canFetch={role !== "viewer"} onFetched={load} />
         {query && <p className="muted small pad">{cases.length === 200 ? "Mehr als 200" : cases.length} {cases.length === 1 ? "Treffer" : "Treffer"} für „{query}“ in allen Fällen. <button className="link" onClick={() => setSearch("")}>Suche löschen</button></p>}
-        {!query && filter === "orders" && <p className="muted small pad">Meldungen von Marktplätzen und Shops zu Aufträgen, zum Beispiel neue Bestellungen, Rückerstattungen und Rücksendungen. Sie bekommen keinen Antwortentwurf. Ist eine Kundenanfrage dabei, im Fall auf „Ist eine Kundenanfrage“ klicken.</p>}
+        {!query && filter === "orders" && <p className="muted small pad">Automatische Meldungen von Marktplätzen, Shops und angebundenen Systemen: neue Aufträge, Rückerstattungen und Rücksendungen, Fehler beim Abgleich, unzustellbare Mails. Sie bekommen keinen Antwortentwurf. Ist eine Kundenanfrage dabei, im Fall auf „Ist eine Kundenanfrage“ klicken.</p>}
         {!query && filter === "info" && <p className="muted small pad">Newsletter, Aktionen und Partner-Infos. Sie bekommen keinen Antwortentwurf. Ist eine Kundenanfrage dabei, im Fall auf „Ist eine Kundenanfrage“ klicken.</p>}
         {!query && (filter === "info" || filter === "orders") && role !== "viewer" && (cases.length > 0 || closedNote) && (
           <div className="close-all pad">
