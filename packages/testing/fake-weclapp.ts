@@ -24,7 +24,7 @@ export interface FakeWeclappData {
 
 export interface FakeWeclapp {
   baseUrl: string;
-  /** Write faults for credit notes: "forbidden" (read-only token), "reset" (draft created, answer lost), "put_fails" (draft created, update rejected). */
+  /** Write faults for credit notes and order cancellation: "forbidden" (read-only token), "reset" (draft created, answer lost), "put_fails" (draft created, update rejected). */
   writeFault: "none" | "forbidden" | "reset" | "put_fails";
   data: FakeWeclappData;
   requests: string[];
@@ -101,6 +101,31 @@ export async function startFakeWeclapp(data: FakeWeclappData, opts: { token: str
         recompute(inv);
         return send(200, inv);
       }
+    }
+    // Order cancellation (refund before invoicing): order by id, shipment by id + PUT, cancelOrManuallyClose.
+    const orderById = /^\/webapp\/api\/v2\/salesOrder\/id\/([^/]+)(\/cancelOrManuallyClose)?$/.exec(url.pathname);
+    if (orderById) {
+      const order = data.salesOrder.find((o) => String(o.id) === decodeURIComponent(orderById[1]!));
+      if (!order) return send(404, { error: "not found" });
+      if (req.method === "GET" && !orderById[2]) return send(200, order);
+      if (req.method !== "POST" || !orderById[2]) return send(405, { error: "not supported" });
+      if (state.writeFault === "forbidden") return send(403, { error: "Der Benutzer hat keine Berechtigung." });
+      const delivered = data.shipment.some((sh) => String(sh.mainSalesOrderId) === String(order.id) && ["SHIPPED", "DELIVERED"].includes(String(sh.status)));
+      order.status = delivered ? "MANUALLY_CLOSED" : "CANCELLED";
+      if (state.writeFault === "reset") return void req.socket.destroy();
+      return send(200, { result: order });
+    }
+    const shipmentById = /^\/webapp\/api\/v2\/shipment\/id\/([^/]+)$/.exec(url.pathname);
+    if (shipmentById) {
+      const sh = data.shipment.find((x) => String(x.id) === decodeURIComponent(shipmentById[1]!));
+      if (!sh) return send(404, { error: "not found" });
+      if (req.method === "GET") return send(200, sh);
+      if (req.method !== "PUT") return send(405, { error: "not supported" });
+      if (state.writeFault === "forbidden") return send(403, { error: "Der Benutzer hat keine Berechtigung." });
+      const body = raw ? JSON.parse(raw) as Record<string, unknown> : {};
+      if (body.id !== sh.id || body.version !== sh.version) return send(409, { error: "optimistic lock" });
+      Object.assign(sh, body, { version: String(Number(sh.version ?? 0) + 1) });
+      return send(200, sh);
     }
     if (req.method !== "GET") return send(405, { error: "read-only fake" });
     // Invoice document: a synthetic PDF, or 404 when the record says it has none (`noPdf`).

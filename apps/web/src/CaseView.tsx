@@ -18,6 +18,7 @@ import { MarketplaceOrderCard } from "./MarketplaceOrder.tsx";
 import { AmazonOfferCard, LISTING_STATE, listingActionText, type ListingAction } from "./AmazonOffer.tsx";
 import { AmazonRefundCard, type MarketplaceRefund } from "./AmazonRefund.tsx";
 import { CreditNoteCard, type CaseCreditNote } from "./CreditNote.tsx";
+import { OrderCancelCard, type CaseOrderCancel } from "./OrderCancel.tsx";
 import { AMAZON_ORDER_ID } from "../../../packages/core/amazon-refund.ts";
 import { returnStatusText, returnSummary, type ReturnFact, type ReturnSummary } from "../../../packages/core/returns.ts";
 import type { RefundDue } from "../../../packages/core/refund-due.ts";
@@ -94,6 +95,8 @@ interface CaseData {
   /** Credit note drafts in weclapp requested from this case, and whether the owner switched them on. */
   creditNotes?: CaseCreditNote[];
   creditNotesEnabled?: boolean;
+  /** Orders cancelled in weclapp from this case (refund before invoicing). */
+  orderCancels?: CaseOrderCancel[];
   /** Goods back in weclapp and no refund recorded yet: the refund is to be done. */
   refund?: RefundDue;
   /** Returned quantities and amounts checked against the order (null when there is nothing to check). */
@@ -115,6 +118,12 @@ const AUDIT_LABEL: Record<string, string> = {
   "erp.credit_note_needs_review": "Gutschrift in weclapp angelegt, Beträge prüfen",
   "erp.credit_note_uncertain": "Gutschrift in weclapp: Antwort unklar",
   "erp.credit_note_failed": "Gutschrift in weclapp: nicht angelegt",
+  "erp.order_cancel_cancelled": "Auftrag und Lieferung in weclapp storniert",
+  "erp.order_cancel_needs_review": "Storno in weclapp: bitte prüfen",
+  "erp.order_cancel_uncertain": "Storno in weclapp: Antwort unklar",
+  "erp.order_cancel_failed": "Storno in weclapp: nicht storniert",
+  "erp.order_cancel_confirmed_manually": "Unklares Storno: in weclapp storniert",
+  "erp.order_cancel_dismissed": "Unklares Storno: nicht storniert",
   "erp.credit_note_confirmed_manually": "Unklare Gutschrift: in weclapp vorhanden",
   "erp.credit_note_dismissed": "Unklare Gutschrift: in weclapp geprüft, keine angelegt",
   "amazon.refund_accepted": "Erstattung von Amazon verarbeitet",
@@ -471,6 +480,9 @@ export function CaseView({ workspaceId, caseId, role, onChanged, onOpenCase }: {
           )}
           {data.creditNotesEnabled && (data.orderLink?.status === "unique" || (data.creditNotes?.length ?? 0) > 0) && (
             <CreditNoteCard key={`cn-${caseId}`} base={base} caseId={caseId} notes={data.creditNotes ?? []} canEdit={canEdit} onDone={() => { void load(); onChanged(); }} />
+          )}
+          {data.creditNotesEnabled && ((data.orderLink?.status === "unique" && (data.orderLink.snapshot?.invoices?.length ?? 0) === 0) || (data.orderCancels?.length ?? 0) > 0) && (
+            <OrderCancelCard key={`oc-${caseId}`} base={base} caseId={caseId} cancels={data.orderCancels ?? []} canEdit={canEdit} onDone={() => { void load(); onChanged(); }} />
           )}
           <Outcome key={`${c.id}:${c.outcome_at ?? ""}`} data={data} canEdit={canEdit} onSave={(outcome, note, amount) => act(() => api("POST", `${base}/cases/${caseId}/outcome`, { outcome, note, ...(amount !== undefined ? { amount } : {}) }), "Gespeichert.")}
             onAddToRefunds={() => act(() => api("POST", `${base}/cases/${caseId}/refund-list`), "Steht jetzt auf der Erstattungsliste.")} />

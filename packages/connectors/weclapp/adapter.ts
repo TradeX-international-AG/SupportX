@@ -5,6 +5,7 @@ import type {
   CreditSourceInvoice,
   InvoiceFact,
   OrderLineFact,
+  OrderCancelResult,
   OrderLookupResult,
   OrderProvider,
   OrderRecord,
@@ -30,9 +31,9 @@ import { assertAllowedEndpoint, HttpError, requestBinary, requestJson } from "..
  * salesInvoice.salesOrderId. The exact mapping of marketplace order numbers to
  * these fields must be confirmed against the operator's tenant (M0 data check).
  *
- * The adapter issues GET requests, with one exception: createCreditNoteDraft,
- * called only after a person confirmed a credit note in the case and the owner
- * switched credit notes on. It never books (no open item). It never creates, rotates or replaces
+ * The adapter issues GET requests, with two exceptions: createCreditNoteDraft and
+ * cancelOrderWithoutInvoice, called only after a person confirmed them in the case
+ * and the owner switched refunds in weclapp on. It never books (no open item). It never creates, rotates or replaces
  * the API token: per weclapp documentation, generating a new token can
  * invalidate the user's previous tokens and break existing integrations.
  */
@@ -316,6 +317,9 @@ export function mapOrder(order: Json, shipments: Json[], invoices: Json[], retri
     retrievedAt,
   };
 }
+
+/** Shipment states in which goods have left: no cancellation any more. */
+const SHIPPED_STATES = new Set(["SHIPPED", "IN_ROUTE", "DELIVERED"]);
 
 function belongsToOrder(shipment: Json, orderId: string): boolean {
   return str(shipment.mainSalesOrderId) === orderId || arr(shipment.salesOrders).some((o) => str(o.id) === orderId);
@@ -782,6 +786,42 @@ export class WeclappOrderProvider implements OrderProvider {
     } catch (error) {
       return { ...base, grossCents: cents(note.grossAmount), adjusted: false, adjustError: (error as Error).message };
     }
+  }
+
+  /**
+   * Cancels an order without invoice and its open shipments. Checks everything
+   * first (order not invoiced, no shipment shipped or delivered), then sets each
+   * open shipment to CANCELLED (full replace of the fresh entity, as weclapp
+   * requires) and finally calls salesOrder/id/{id}/cancelOrManuallyClose.
+   * weclapp cancels an order with nothing delivered; otherwise it would close it
+   * manually, which the caller sees in orderStatus.
+   */
+  async cancelOrderWithoutInvoice(orderId: string): Promise<OrderCancelResult> {
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(orderId)) throw new Error("Ungültige Auftrags-ID.");
+    const order = await this.#call("GET", `salesOrder/id/${encodeURIComponent(orderId)}`);
+    const orderNumber = str(order.orderNumber);
+    if (order.invoiced === true) throw new Error(`Auftrag ${orderNumber ?? orderId} ist in weclapp schon berechnet. Bitte eine Gutschrift statt eines Stornos.`);
+    if (str(order.status) === "CANCELLED") throw new Error(`Auftrag ${orderNumber ?? orderId} ist in weclapp schon storniert.`);
+    const shipments = (await this.#get("shipment", { "mainSalesOrderId-eq": orderId, pageSize: "100" })).filter((s) => belongsToOrder(s, orderId));
+    const gone = shipments.filter((s) => SHIPPED_STATES.has(str(s.status) ?? ""));
+    if (gone.length) throw new Error(`Lieferung ${gone.map((s) => str(s.shipmentNumber) ?? String(s.id)).join(", ")} ist in weclapp schon versendet. Storno nicht möglich, bitte über Retoure und Gutschrift.`);
+    const result: Array<{ id: string; number?: string; before?: string; after?: string }> = [];
+    for (const s of shipments) {
+      const id = String(s.id);
+      const before = str(s.status);
+      if (before === "CANCELLED") {
+        result.push({ id, number: str(s.shipmentNumber), before, after: before });
+        continue;
+      }
+      // Fresh, full entity: weclapp replaces the whole record on PUT.
+      const fresh = await this.#call("GET", `shipment/id/${encodeURIComponent(id)}`);
+      if (SHIPPED_STATES.has(str(fresh.status) ?? "")) throw new Error(`Lieferung ${str(fresh.shipmentNumber) ?? id} wurde gerade versendet. Storno abgebrochen.`);
+      const updated = await this.#call("PUT", `shipment/id/${encodeURIComponent(id)}`, { ...fresh, status: "CANCELLED" });
+      result.push({ id, number: str(updated.shipmentNumber) ?? str(s.shipmentNumber), before, after: str(updated.status) });
+    }
+    const res = await this.#call("POST", `salesOrder/id/${encodeURIComponent(orderId)}/cancelOrManuallyClose`, {});
+    const after = (res.result && typeof res.result === "object" ? res.result : res) as Json;
+    return { orderStatus: str(after.status), orderNumber: str(after.orderNumber) ?? orderNumber, shipments: result };
   }
 
   async checkAccess(): Promise<{ ok: boolean; detail: string }> {

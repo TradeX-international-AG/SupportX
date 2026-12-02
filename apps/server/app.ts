@@ -54,6 +54,7 @@ import { createPhoneToken, deletePhoneConnection, getPhoneSettings, handlePhoneW
 import { AMAZON_CALLBACK_PATH, AMAZON_LOGIN_PATH, completeAmazonConsent, continueAmazonConsent, startAmazonConsent } from "../../packages/services/amazon-oauth.ts";
 import { checkAmazonListingConnection, closeAmazonOffer, deleteAmazonListingConnection, getAmazonListingSettings, lookupAmazonListing, saveAmazonListingConnection, setAmazonRefundsEnabled } from "../../packages/services/amazon-listings.ts";
 import { createCreditNote, lookupCreditNote, setCreditNotesEnabled, settleUncertainCreditNote } from "../../packages/services/credit-notes.ts";
+import { cancelCaseOrder, lookupOrderCancel, settleUncertainOrderCancel } from "../../packages/services/order-cancel.ts";
 import { checkAmazonRefund, issueAmazonRefund, lookupAmazonRefundOrder, settleUncertainAmazonRefund } from "../../packages/services/amazon-refunds.ts";
 import { batchCandidates, sendMany } from "../../packages/services/batch.ts";
 import { supportReport } from "../../packages/services/reports.ts";
@@ -403,6 +404,17 @@ export async function buildServer(ctx: AppContext, opts: { logger?: boolean; eba
       req.body,
     );
     return createCreditNote(ctx, await actor(req), (req.params as { id: string }).id, body);
+  });
+  // Refund before invoicing: cancel order + open shipments in weclapp, read first, write only with the dialog's confirmation.
+  app.post("/api/w/:ws/cases/:id/order-cancel/lookup", async (req) => lookupOrderCancel(ctx, await actor(req), (req.params as { id: string }).id));
+  app.post("/api/w/:ws/cases/:id/order-cancel", async (req) => {
+    const body = parse(z.object({ confirm: z.literal(true), orderId: z.string().min(1).max(64) }), req.body);
+    return cancelCaseOrder(ctx, await actor(req), (req.params as { id: string }).id, body);
+  });
+  app.post("/api/w/:ws/cases/:id/order-cancel/:cancelId/settle", async (req) => {
+    const p = req.params as { id: string; cancelId: string };
+    await settleUncertainOrderCancel(ctx, await actor(req), p.id, p.cancelId, parse(z.object({ confirm: z.literal(true), outcome: z.enum(["cancelled", "not_cancelled"]) }), req.body));
+    return { ok: true };
   });
   app.post("/api/w/:ws/cases/:id/credit-note/:noteId/settle", async (req) => {
     const p = req.params as { id: string; noteId: string };

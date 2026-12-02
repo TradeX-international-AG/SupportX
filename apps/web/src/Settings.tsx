@@ -173,12 +173,12 @@ export function Settings({ workspaceId, role }: { workspaceId: string; role: Rol
               <input type="checkbox" checked={!!weclappErp.credit_notes_enabled} disabled={!owner}
                 onChange={(e) => {
                   const on = e.target.checked;
-                  if (on && !window.confirm("Gutschriften aus dem Fall freischalten? Dann kann jede Person mit Bearbeiten-Recht im Fall eine Gutschrift als Entwurf in weclapp anlegen, immer mit Bestätigung. Gebucht wird weiter in weclapp.")) return;
+                  if (on && !window.confirm("Erstattungen in weclapp aus dem Fall freischalten? Dann kann jede Person mit Bearbeiten-Recht im Fall eine Gutschrift als Entwurf anlegen oder, wenn es noch keine Rechnung gibt, Auftrag und Lieferung stornieren, immer mit Bestätigung. Gebucht wird weiter in weclapp.")) return;
                   void act(() => api("PUT", `${base}/erp/credit-notes`, { enabled: on }), () => (on ? "Gutschriften aus dem Fall freigeschaltet." : "Gutschriften aus dem Fall ausgeschaltet."));
                 }} />
-              Gutschriften aus dem Fall als Entwurf anlegen
+              Erstattungen aus dem Fall: Gutschrift-Entwurf oder Storno
             </label>
-            <span className="muted small">SupportX legt die Gutschrift zur Rechnung in weclapp an (Status „Neu“, nicht gebucht), mit den Beträgen aus der Erstattung. Der weclapp-Benutzer des API-Tokens braucht dafür das Recht, Ausgangsrechnungen anzulegen und zu ändern.</span>
+            <span className="muted small">SupportX legt die Gutschrift zur Rechnung in weclapp an (Status „Neu“, nicht gebucht), mit den Beträgen aus der Erstattung. Gibt es noch keine Rechnung, storniert es stattdessen Auftrag und noch nicht versendete Lieferungen. Der weclapp-Benutzer des API-Tokens braucht dafür das Recht, Ausgangsrechnungen anzulegen und zu ändern sowie Aufträge und Lieferungen zu ändern.</span>
           </div>
         )}
       </SetupCard>}

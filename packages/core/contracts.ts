@@ -192,6 +192,15 @@ export interface CreditNoteDraftResult {
   grossCents: number;
 }
 
+/** Result of cancelling an order without invoice in the ERP (refund before invoicing). */
+export interface OrderCancelResult {
+  /** Order status after the call, e.g. CANCELLED (or MANUALLY_CLOSED when the ERP closed instead of cancelling). */
+  orderStatus?: string;
+  orderNumber?: string;
+  /** Shipments of the order: status before and after. A shipment already cancelled is listed unchanged. */
+  shipments: ReadonlyArray<{ id: string; number?: string; before?: string; after?: string }>;
+}
+
 // ---------------------------------------------------------------------------
 // Order context
 
@@ -340,7 +349,7 @@ export interface ReferenceQuery {
   kind: "order" | "invoice" | "tracking";
 }
 
-/** Order context, read only, plus one optional write: a credit note draft after a person confirmed it. Implemented for weclapp and (read only) plentymarkets. */
+/** Order context, read only, plus optional writes after a person confirmed them: a credit note draft, or cancelling an order without invoice. Implemented for weclapp and (read only) plentymarkets. */
 export interface OrderProvider {
   readonly kind: ErpProvider;
   findOrders(references: ReadonlyArray<ReferenceQuery>, scope: OrderScopeRule): Promise<OrderLookupResult>;
@@ -356,6 +365,12 @@ export interface OrderProvider {
    * A person checks and books it in the ERP.
    */
   createCreditNoteDraft?(invoiceId: string, input: CreditNoteDraftInput): Promise<CreditNoteDraftResult>;
+  /**
+   * Cancels an order that has no invoice yet, together with its shipments that
+   * have not left (refund before invoicing). Refuses, before writing anything,
+   * when the order is invoiced or a shipment is shipped or delivered.
+   */
+  cancelOrderWithoutInvoice?(orderId: string): Promise<OrderCancelResult>;
   /** What a caller must know about the order and where its invoices go (phone hotline). Read only, never stored. */
   callerCheck?(orderId: string): Promise<CallerCheckData>;
   /** The customer's address for a return label (delivery address first). Read only, not stored with the case. */
