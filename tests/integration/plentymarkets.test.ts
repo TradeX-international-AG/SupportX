@@ -51,6 +51,7 @@ function addOrders(f: FakePlenty) {
     orderItems: [],
     documents: [{ id: 95, type: "credit_note", numberWithPrefix: "GS-2026-0042", displayDate: "2026-11-27T09:00:00+01:00" }],
   });
+  f.variations.set("2001", { id: 2001, itemId: 300, stock: [{ warehouseId: 1, netStock: 7, physicalStock: 9, reservedStock: 2 }] });
   f.orders.set("1043", { id: 1043, typeId: 1, statusId: 5.1, referrerId: 0, amounts: [], properties: [], orderItems: [], packageNumbers: [] });
 }
 
@@ -104,6 +105,9 @@ describe("plentymarkets as order system", () => {
     assert.equal(o.salesChannelName, "Amazon Deutschland");
     assert.equal(o.customerId, "555");
     assert.deepEqual(o.lines.map((l: any) => [l.title, l.quantity, l.grossAmount]), [["Bio-Tee 100 g", 2, 25.8]]);
+    // Stock and item link of the variation, read in the same lookup.
+    assert.deepEqual(o.lines[0].stock, { state: "read", quantity: 7, physical: 9 });
+    assert.equal(o.lines[0].articleUrl, `${new URL(fake.baseUrl).origin}/plenty/terra/item/item/300/variation/2001`);
     assert.equal(o.shippingGrossAmount, 4.9);
     assert.equal(o.grossAmount, 34.8);
     assert.deepEqual(o.shipments[0].parcels.map((p: any) => p.trackingId), ["00340434161094042557"]);

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { orderLinks, type OrderLink } from "./order-links.ts";
+import { safeArticleHref, stockLabel, type LineStock } from "./line-stock.ts";
 import { checkSubjectPattern, subjectPattern } from "../../../packages/core/subject-pattern.ts";
 import { api, fmtDate, MATCH_LABEL, OUTBOX_LABEL, PLATFORM_LABEL } from "./api.ts";
 import { PlatformIcon } from "./PlatformIcon.tsx";
@@ -44,7 +45,8 @@ interface Shipment {
 }
 interface OrderSnapshot {
   id: string; orderNumber?: string; orderNumberAtCustomer?: string; orderDate?: string; status?: string; salesChannel?: string;
-  lines: Array<{ id: string; title: string; articleNumber?: string; quantity: number; shippedQuantity?: number; returnedQuantity?: number; grossWeightKg?: number; netWeightKg?: number }>;
+  provider?: string;
+  lines: Array<{ id: string; title: string; articleNumber?: string; quantity: number; shippedQuantity?: number; returnedQuantity?: number; grossWeightKg?: number; netWeightKg?: number; stock?: LineStock; articleUrl?: string }>;
   shipments: Shipment[];
   invoices: Array<{ id: string; invoiceNumber?: string; invoiceDate?: string; status?: string; paymentStatus?: string; type?: string }>;
   returns?: ReturnFact[];
@@ -1266,7 +1268,16 @@ function OrderDetails({ order, links, origin, invoices, returns, refund, check, 
           const erp = l.returnedQuantity ?? 0;
           // The return check counts the returns themselves; weclapp's returnedQuantity on the line is often not updated.
           const back = cl?.isSet ? "Set, gezählt an den Teilen" : cl && cl.received !== erp ? `zurück ${cl.received} laut Retoure, am Auftrag ${erp}` : `retourniert ${cl ? cl.received : erp}`;
-          return <li key={l.id}>{l.quantity} × {l.title} <span className="muted small">(versendet {l.shippedQuantity ?? 0}, {back}{cl?.partOf ? `, Teil von „${cl.partOf}“` : ""}{unitKg ? `, je ${formatKg(unitKg)}` : ""})</span></li>;
+          const stock = stockLabel(l.stock, order.provider, order.retrievedAt, fmtDate);
+          const href = safeArticleHref(l.articleUrl);
+          const erpName = order.provider === "plentymarkets" ? "plentymarkets" : "weclapp";
+          return (
+            <li key={l.id}>
+              {l.quantity} × {l.title} <span className="muted small">(versendet {l.shippedQuantity ?? 0}, {back}{cl?.partOf ? `, Teil von „${cl.partOf}“` : ""}{unitKg ? `, je ${formatKg(unitKg)}` : ""})</span>
+              {stock && <span className={`line-stock ${stock.tone}`} title={stock.title}>{stock.text}</span>}
+              {href && <a className="line-article small" href={href} target="_blank" rel="noopener noreferrer" title={`Artikel${l.articleNumber ? ` ${l.articleNumber}` : ""} in ${erpName} öffnen`}>Artikel ↗</a>}
+            </li>
+          );
         })}
       </ul>
       <h4>Lieferungen ({order.shipments.length})</h4>

@@ -4,7 +4,7 @@ import type { AddressInfo } from "node:net";
 /**
  * Local stand-in for the weclapp REST API v2 (GET only), serving synthetic data.
  * Used by contract tests and the demo. It implements only the filters the
- * adapter uses: <field>-eq on all three resources (dotted paths into lists match
+ * adapter uses: <field>-eq and <field>-in=[a,b] on all resources, page/pageSize (dotted paths into lists match
  * any element), plus the result envelope and token check.
  */
 export interface FakeWeclappData {
@@ -16,6 +16,8 @@ export interface FakeWeclappData {
   incomingGoods?: Array<Record<string, unknown>>;
   shipmentReturnReason?: Array<Record<string, unknown>>;
   currency?: Array<Record<string, unknown>>;
+  /** Stock per storage place ({ articleId, quantity: "12" }). */
+  warehouseStock?: Array<Record<string, unknown>>;
   /** Sales channels as set up in weclapp ({ key: "NET3", name: "DocMorris" }). */
   salesChannels?: Array<{ key: string; name: string }>;
 }
@@ -111,7 +113,7 @@ export async function startFakeWeclapp(data: FakeWeclappData, opts: { token: str
     }
     // Sales channel names as set up by the merchant (key → name).
     if (url.pathname === "/webapp/api/v2/salesChannel/activeSalesChannels") return send(200, { result: data.salesChannels ?? [] });
-    const match = /^\/webapp\/api\/v2\/(salesOrder|shipment|salesInvoice|article|incomingGoods|shipmentReturnReason|currency)$/.exec(url.pathname);
+    const match = /^\/webapp\/api\/v2\/(salesOrder|shipment|salesInvoice|article|incomingGoods|shipmentReturnReason|currency|warehouseStock)$/.exec(url.pathname);
     if (!match) return send(404, { error: "not found" });
     // A user without the right for this resource (e.g. no access to goods receipts).
     if (opts.forbidden?.includes(match[1]!)) return send(403, { error: "forbidden" });
@@ -120,12 +122,18 @@ export async function startFakeWeclapp(data: FakeWeclappData, opts: { token: str
     }
     let rows = data[match[1] as keyof FakeWeclappData] ?? [];
     for (const [key, value] of url.searchParams) {
+      if (key.endsWith("-in")) {
+        const wanted = value.replace(/^\[|\]$/g, "").split(",").map((v) => v.trim());
+        rows = rows.filter((row) => values(row, key.slice(0, -3).split(".")).some((v) => wanted.includes(String(v ?? ""))));
+        continue;
+      }
       if (!key.endsWith("-eq")) continue;
       const field = key.slice(0, -3);
       rows = rows.filter((row) => values(row, field.split(".")).some((v) => String(v ?? "") === value));
     }
     const pageSize = Number(url.searchParams.get("pageSize") ?? 100);
-    send(200, { result: rows.slice(0, pageSize) });
+    const page = Math.max(1, Number(url.searchParams.get("page") ?? 1));
+    send(200, { result: rows.slice((page - 1) * pageSize, page * pageSize) });
   });
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);

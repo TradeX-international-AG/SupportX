@@ -434,6 +434,8 @@ export interface FakePlenty {
   baseUrl: string;
   /** Orders by id, with embedded orderItems, properties, relations, documents, shippingPackages, tags. */
   orders: Map<string, Record<string, unknown>>;
+  /** Variations by id ({ id, itemId, stock: [{ warehouseId, netStock, physicalStock }] }) for GET /rest/items/variations. */
+  variations: Map<string, Record<string, unknown>>;
   /** Refuse `with[]` relations (HTTP 400) like a system without them. */
   refuseRelations: boolean;
   requests: string[];
@@ -448,6 +450,7 @@ export interface FakePlenty {
  */
 export async function startFakePlenty(opts: { username: string; password: string; ignoreExternalFilter?: boolean }): Promise<FakePlenty> {
   const orders: FakePlenty["orders"] = new Map();
+  const variations: FakePlenty["variations"] = new Map();
   const requests: string[] = [];
   const token = "plenty-token-1";
   const state = { logins: 0, refuseRelations: false };
@@ -473,6 +476,12 @@ export async function startFakePlenty(opts: { username: string; password: string
     }
     if (url.pathname === "/rest/orders/statuses") return json(res, 200, { entries: [{ statusId: 7, names: { de: "Warenausgang gebucht" } }, { statusId: 5.1, names: { de: "Wartet auf Lager" } }] });
     if (url.pathname === "/rest/orders/referrers") return json(res, 200, [{ id: 0, name: "Mandant (Shop)" }, { id: 4.01, name: "Amazon Deutschland" }]);
+    if (url.pathname === "/rest/items/variations") {
+      const id = url.searchParams.get("id");
+      const rows = [...variations.values()].filter((v) => !id || String(v.id) === id);
+      const withStock = (url.searchParams.get("with") ?? "").split(",").includes("stock");
+      return json(res, 200, { page: 1, isLastPage: true, entries: rows.map(({ stock, ...v }) => ({ ...v, ...(withStock ? { stock } : {}) })) });
+    }
     const pkg = /^\/rest\/orders\/(\d+)\/packagenumbers$/.exec(url.pathname);
     if (pkg) {
       const o = orders.get(pkg[1]!);
@@ -491,7 +500,7 @@ export async function startFakePlenty(opts: { username: string; password: string
   });
   const baseUrl = await listen(server);
   return {
-    baseUrl, orders, requests,
+    baseUrl, orders, variations, requests,
     get logins() { return state.logins; },
     get refuseRelations() { return state.refuseRelations; },
     set refuseRelations(v: boolean) { state.refuseRelations = v; },

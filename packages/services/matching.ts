@@ -167,7 +167,8 @@ export async function refreshOrderLink(ctx: AppContext, actor: Actor, conversati
   // jsonb does not keep key order, so compare a canonical form (sorted keys, without the retrieval time).
   const canonical = (v: unknown): unknown =>
     Array.isArray(v) ? v.map(canonical) : v && typeof v === "object" ? Object.fromEntries(Object.entries(v).filter(([, x]) => x !== undefined).sort(([a], [b]) => a.localeCompare(b)).map(([k, x]) => [k, canonical(x)])) : v;
-  const strip = (o: OrderRecord | null) => (o ? JSON.stringify(canonical({ ...o, retrievedAt: undefined })) : null);
+  // Stock and article links are shown beside the positions but change nothing the draft relies on.
+  const strip = (o: OrderRecord | null) => (o ? JSON.stringify(canonical({ ...o, retrievedAt: undefined, lines: o.lines.map((l) => ({ ...l, stock: undefined, articleUrl: undefined })) })) : null);
   const changed = strip(link.snapshot) !== strip(result.order);
   await withTx(ctx.db, async (tx) => {
     if (changed) {

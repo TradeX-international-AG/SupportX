@@ -214,6 +214,52 @@ interface Extras {
    */
   children?: ReadonlyArray<Json>;
   childrenError?: string;
+  /** Variations of the order lines with item id and stock (GET /rest/items/variations with=stock), or "failed". */
+  variations?: VariationsRead;
+  /** Address of the plentymarkets system, for links to the items. */
+  baseUrl?: string;
+}
+
+export interface VariationFact {
+  itemId?: string;
+  /** Sum over all warehouses: netStock (available) and physicalStock. Undefined when plenty sent no stock rows. */
+  net?: number;
+  physical?: number;
+}
+export type VariationsRead = ReadonlyMap<string, VariationFact> | "failed";
+
+/** Item page in the plentymarkets back end ({itemId}, {variationId}). Not yet confirmed on a live system. */
+export const PLENTY_ITEM_PATH = "/plenty/terra/item/item/{itemId}/variation/{variationId}";
+
+export function plentyItemUrl(baseUrl: string | undefined, itemId: string | undefined, variationId: string | undefined): string | undefined {
+  if (!baseUrl || !itemId || !variationId || !/^\d{1,20}$/.test(itemId) || !/^\d{1,20}$/.test(variationId)) return undefined;
+  try {
+    return new URL(baseUrl).origin + PLENTY_ITEM_PATH.replace("{itemId}", itemId).replace("{variationId}", variationId);
+  } catch {
+    return undefined;
+  }
+}
+
+/** Stock rows of one variation (one per warehouse), summed. */
+export function variationFact(variation: Json): VariationFact {
+  const rows = arr(variation.stock);
+  const sum = (key: "netStock" | "physicalStock", old: "stockNet" | "stockPhysical") => {
+    const values = rows.map((r) => num(r[key] ?? r[old])).filter((v): v is number => v !== undefined);
+    return values.length ? Math.round(values.reduce((a, b) => a + b, 0) * 1000) / 1000 : undefined;
+  };
+  const itemId = str(variation.itemId);
+  const net = sum("netStock", "stockNet");
+  const physical = sum("physicalStock", "stockPhysical");
+  return { ...(itemId ? { itemId } : {}), ...(net !== undefined ? { net } : {}), ...(physical !== undefined ? { physical } : {}) };
+}
+
+function lineStock(variationId: string | undefined, variations: VariationsRead | undefined): OrderLineFact["stock"] {
+  if (!variationId || variations === undefined) return undefined;
+  if (variations === "failed") return { state: "failed" };
+  const v = variations.get(variationId);
+  if (!v) return { state: "failed" };
+  // A variation without stock rows has never been booked into a warehouse.
+  return { state: "read", quantity: v.net ?? 0, ...(v.physical !== undefined ? { physical: v.physical } : {}) };
 }
 
 /** The order item a component belongs to (item `references`, referenceType bundle/set/parent). */
@@ -302,14 +348,20 @@ export function mapPlentyOrder(order: Json, retrievedAt: string, extras: Extras 
     }
     if (type !== undefined && !GOODS_ITEM_TYPES.has(type)) return;
     const parent = itemReference(item, ["bundle", "set"]);
+    const variationId = str(item.itemVariationId);
+    const stock = lineStock(variationId, extras.variations);
+    const variation = variationId && extras.variations && extras.variations !== "failed" ? extras.variations.get(variationId) : undefined;
+    const articleUrl = plentyItemUrl(extras.baseUrl, variation?.itemId, variationId);
     lines.push({
       id: str(item.id) ?? `${id}-${index + 1}`,
       position: index + 1,
       title: str(item.orderItemName) ?? "Position",
-      ...(str(item.itemVariationId) ? { articleId: str(item.itemVariationId) } : {}),
+      ...(variationId ? { articleId: variationId } : {}),
       quantity,
       ...(unit !== undefined ? { grossAmount: round2(unit * quantity) } : {}),
       ...(parent ? { parentLineId: parent } : {}),
+      ...(stock ? { stock } : {}),
+      ...(articleUrl ? { articleUrl } : {}),
     });
   });
 
@@ -523,7 +575,7 @@ export class PlentyOrderProvider implements OrderProvider {
   }
 
   async #record(order: Json): Promise<OrderRecord> {
-    const [names, packageNumbers, related] = await Promise.all([this.#names(), this.#packageNumbers(order), this.#children(order)]);
+    const [names, packageNumbers, related, variations] = await Promise.all([this.#names(), this.#packageNumbers(order), this.#children(order), this.#variations(order)]);
     const statusKey = num(order.statusId);
     return mapPlentyOrder(order, new Date().toISOString(), {
       statusName: statusKey !== undefined ? names.statuses.get(String(statusKey)) : undefined,
@@ -532,7 +584,33 @@ export class PlentyOrderProvider implements OrderProvider {
       statusNames: names.statuses,
       children: related.children,
       ...(related.error ? { childrenError: related.error } : {}),
+      variations,
+      baseUrl: this.#baseUrl,
     });
+  }
+
+  /**
+   * Item id and current stock of the ordered variations, one call per variation
+   * (at most 20). plenty ignores unknown filters, so only a returned variation with
+   * the asked id counts. Best effort: a failure only hides stock and link.
+   */
+  async #variations(order: Json): Promise<VariationsRead> {
+    const ids = [...new Set(arr(order.orderItems)
+      .filter((it) => { const t = num(it.typeId); return t === undefined || GOODS_ITEM_TYPES.has(t); })
+      .map((it) => str(it.itemVariationId))
+      .filter((v): v is string => !!v && /^\d{1,20}$/.test(v)))].slice(0, 20);
+    if (ids.length === 0) return new Map();
+    try {
+      const found = new Map<string, VariationFact>();
+      await Promise.all(ids.map(async (variationId) => {
+        const rows = entries(await this.#get("items/variations", [["id", variationId], ["with", "stock"], ["itemsPerPage", "5"]]));
+        const row = rows.find((r) => str(r.id) === variationId);
+        if (row) found.set(variationId, variationFact(row));
+      }));
+      return found;
+    } catch {
+      return "failed";
+    }
   }
 
   /** A return or credit note leads to its sales order; any other order type stays as it is. */

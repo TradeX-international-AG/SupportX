@@ -222,6 +222,14 @@ export interface OrderLineFact {
   /** Weight of one unit from the linked ERP article, in kg (weclapp articleGrossWeight / articleNetWeight). */
   grossWeightKg?: number;
   netWeightKg?: number;
+  /**
+   * Stock of the linked ERP article when the order was retrieved. "read": sum over
+   * all warehouses (weclapp warehouseStock; plentymarkets netStock = available).
+   * "not_stocked": the article keeps no stock (service, set). "failed": not readable.
+   */
+  stock?: { state: "read"; quantity: number; physical?: number } | { state: "not_stocked" | "failed" };
+  /** Page of the linked article in the ERP's web interface, built from the connection address. */
+  articleUrl?: string;
 }
 
 export interface ParcelFact {

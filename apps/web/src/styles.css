@@ -409,3 +409,10 @@ button.pattern-choice code { font-family: var(--mono); font-size: 12px; color: v
 .platform-mark-via { position: absolute; right: -5px; bottom: -5px; display: inline-flex; align-items: center; justify-content: center; width: 16px; height: 16px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--card); color: var(--muted); }
 .case-item.selected .platform-mark { border-color: var(--text); }
 .case-head h2.with-mark { display: flex; align-items: center; gap: 12px; }
+
+/* Order positions: ERP stock and link to the article. */
+.line-stock { display: inline-block; margin-left: 8px; padding: 1px 6px; border: 1px solid var(--line); border-radius: var(--radius); font-family: var(--mono); font-size: 11px; white-space: nowrap; vertical-align: 1px; }
+.line-stock.ok { color: var(--ok); background: var(--ok-bg); border-color: transparent; }
+.line-stock.warn { color: var(--warn); background: var(--warn-bg); border-color: transparent; }
+.line-stock.muted { color: var(--muted); }
+.line-article { margin-left: 8px; white-space: nowrap; }

@@ -209,12 +209,49 @@ export interface ReturnsRead {
   error?: string;
 }
 
-export function mapOrder(order: Json, shipments: Json[], invoices: Json[], retrievedAt: string, articles: Json[] = [], returns?: ReturnsRead, weightsRead = true, currency?: string): OrderRecord {
+/** weclapp page of an article, relative to the tenant origin (as ASEIO links it; weclapp forwards to the current article view). */
+export const WECLAPP_ARTICLE_PATH = "/webapp/view/products/articles/ArticleDetail.page?entityId={id}";
+
+/** weclapp ids are numbers; test data uses short names. Nothing that could break a filter list or a link. */
+const SAFE_ID = /^[A-Za-z0-9_-]{1,40}$/;
+
+/** Link to an article in weclapp, from the API address of the connection. */
+export function weclappArticleUrl(apiBaseUrl: string | undefined, articleId: string | undefined): string | undefined {
+  if (!apiBaseUrl || !articleId || !SAFE_ID.test(articleId)) return undefined;
+  try {
+    return new URL(apiBaseUrl).origin + WECLAPP_ARTICLE_PATH.replace("{id}", encodeURIComponent(articleId));
+  } catch {
+    return undefined;
+  }
+}
+
+/** Stock per article id (sum over all storage places), or "failed" when weclapp could not be read. */
+export type StockRead = Map<string, number> | "failed";
+
+export interface OrderExtras {
+  stock?: StockRead;
+  /** API address of the connection, for links to the articles. */
+  apiBaseUrl?: string;
+}
+
+function lineStock(articleId: string | undefined, article: Json | undefined, stock: StockRead | undefined): OrderLineFact["stock"] {
+  if (!articleId || stock === undefined) return undefined;
+  // Only storable articles keep stock in weclapp (not services, sets or shipping costs).
+  const type = str(article?.articleType);
+  if (type && type !== "STORABLE") return { state: "not_stocked" };
+  if (stock === "failed") return { state: "failed" };
+  // No warehouseStock row means nothing in stock.
+  return { state: "read", quantity: Math.round((stock.get(articleId) ?? 0) * 1000) / 1000 };
+}
+
+export function mapOrder(order: Json, shipments: Json[], invoices: Json[], retrievedAt: string, articles: Json[] = [], returns?: ReturnsRead, weightsRead = true, currency?: string, extras: OrderExtras = {}): OrderRecord {
   const articlesById = new Map(articles.map((a) => [String(a.id), a]));
   const lines: OrderLineFact[] = arr(order.orderItems).map((item, i) => {
     const article = articlesById.get(str(item.articleId) ?? "");
     const grossWeightKg = kg(article?.articleGrossWeight);
     const netWeightKg = kg(article?.articleNetWeight);
+    const stock = lineStock(str(item.articleId), article, extras.stock);
+    const articleUrl = weclappArticleUrl(extras.apiBaseUrl, str(item.articleId));
     return {
       id: String(item.id ?? `line-${i + 1}`),
       position: num(item.positionNumber),
@@ -229,6 +266,8 @@ export function mapOrder(order: Json, shipments: Json[], invoices: Json[], retri
       ...(num(item.grossAmount) !== undefined ? { grossAmount: num(item.grossAmount) } : {}),
       ...(grossWeightKg !== undefined ? { grossWeightKg } : {}),
       ...(netWeightKg !== undefined ? { netWeightKg } : {}),
+      ...(stock ? { stock } : {}),
+      ...(articleUrl ? { articleUrl } : {}),
     };
   });
   const linesById = new Map(lines.map((l) => [l.id, l]));
@@ -413,11 +452,11 @@ export class WeclappOrderProvider implements OrderProvider {
     }
     if (rejected.length) console.warn(`[weclapp] Filter abgelehnt, Daten fehlen evtl. am Auftrag: ${rejected.join(", ")}`);
     const ownShipments = shipments.filter((s) => belongsToOrder(s, id));
-    const [articles, returns, currency, channelName] = await Promise.all([
-      this.#articles(order), this.#returns(order, ownShipments), this.#currency(str(order.recordCurrencyId)), this.#salesChannelName(str(order.salesChannel)),
+    const [articles, returns, currency, channelName, stock] = await Promise.all([
+      this.#articles(order), this.#returns(order, ownShipments), this.#currency(str(order.recordCurrencyId)), this.#salesChannelName(str(order.salesChannel)), this.#stock(order),
     ]);
     // Weights count as read only when every linked article could be read.
-    const record = mapOrder(order, ownShipments, [...invoices.values()], new Date().toISOString(), articles.rows, returns, !articles.failed, currency);
+    const record = mapOrder(order, ownShipments, [...invoices.values()], new Date().toISOString(), articles.rows, returns, !articles.failed, currency, { stock, apiBaseUrl: this.#baseUrl });
     return channelName ? { ...record, salesChannelName: channelName } : record;
   }
 
@@ -497,6 +536,33 @@ export class WeclappOrderProvider implements OrderProvider {
       return new Map(rows.map((r) => [String(r.id), str(r.name) ?? ""]).filter(([, name]) => !!name) as Array<[string, string]>);
     } catch {
       return new Map();
+    }
+  }
+
+  /**
+   * Current stock of the order's articles: warehouseStock rows (one per storage
+   * place) summed per article, like ASEIO does. Best effort: a failure only hides the stock.
+   */
+  async #stock(order: Json): Promise<StockRead> {
+    const ids = [...new Set(arr(order.orderItems).map((item) => str(item.articleId)).filter((v): v is string => !!v && SAFE_ID.test(v)))].slice(0, 50);
+    if (ids.length === 0) return new Map();
+    try {
+      const totals = new Map<string, number>();
+      for (let page = 1; page <= 5; page++) {
+        const rows = await this.#get("warehouseStock", { "articleId-in": `[${ids.join(",")}]`, pageSize: "100", page: String(page) });
+        for (const row of rows) {
+          const articleId = str(row.articleId);
+          const quantity = Number(row.quantity);
+          // Only rows for the asked articles; a quantity that cannot be read is an error, not 0.
+          if (!articleId || !ids.includes(articleId)) continue;
+          if (!Number.isFinite(quantity)) return "failed";
+          totals.set(articleId, (totals.get(articleId) ?? 0) + quantity);
+        }
+        if (rows.length < 100) return totals;
+      }
+      return "failed";
+    } catch {
+      return "failed";
     }
   }
 

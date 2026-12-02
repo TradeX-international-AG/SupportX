@@ -80,6 +80,12 @@ export function demoWeclappData(): FakeWeclappData {
       { id: "ART-soi-4", articleNumber: "D-1004", name: "Demo-Kaffeebecher, blau", articleGrossWeight: "0.35" },
       { id: "ART-soi-6", articleNumber: "D-1006", name: "Demo-Kissenbezug 40x40, rot" },
     ],
+    // Stock per storage place, as weclapp lists it (quantity as decimal string). No row = nothing in stock.
+    warehouseStock: [
+      { id: "ws-1", articleId: "ART-soi-1", warehouseId: "wh-1", storagePlaceId: "sp-1", quantity: "12" },
+      { id: "ws-2", articleId: "ART-soi-1", warehouseId: "wh-1", storagePlaceId: "sp-2", quantity: "3" },
+      { id: "ws-3", articleId: "ART-soi-2", warehouseId: "wh-1", storagePlaceId: "sp-3", quantity: "40" },
+    ],
     shipment: [
       {
         id: "sh-1", shipmentNumber: "LS-5001", mainSalesOrderId: "so-amz-1", salesOrders: [{ id: "so-amz-1" }], status: "SHIPPED",
