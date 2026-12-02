@@ -418,7 +418,7 @@ export async function refundReplyDraft(ctx: AppContext, actor: Actor, conversati
 }
 
 /** Which writer this workspace uses: its own Claude key, the installation's Claude, or the free templates. */
-async function providerFor(ctx: AppContext, ws: Pick<WorkspaceRow, "ai_enabled" | "ai_secret_id">, workspaceId: string): Promise<AiProvider> {
+export async function providerFor(ctx: AppContext, ws: Pick<WorkspaceRow, "ai_enabled" | "ai_secret_id">, workspaceId: string): Promise<AiProvider> {
   if (!ws.ai_enabled) return new RulesProvider();
   return ws.ai_secret_id ? ctx.aiWithKey(await ctx.secrets.read(ctx.db, workspaceId, ws.ai_secret_id)) : ctx.ai;
 }

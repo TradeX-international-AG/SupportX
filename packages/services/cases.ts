@@ -62,8 +62,8 @@ const WAITING_SINCE = `CASE WHEN c.status = 'open' AND c.category = 'support' TH
  * "Systemmails" and "Werbung & Infos": only what is not done yet.
  * "Alle erledigt" closes them; a new mail in the same thread opens the case again.
  */
-const ORDERS_OPEN = `c.status <> 'closed' AND ${SYSTEM_MAIL_SQL}`;
-const INFO_OPEN = `c.status <> 'closed' AND c.category = 'info' AND NOT ${SYSTEM_MAIL_SQL}`;
+export const ORDERS_OPEN = `c.status <> 'closed' AND ${SYSTEM_MAIL_SQL}`;
+export const INFO_OPEN = `c.status <> 'closed' AND c.category = 'info' AND NOT ${SYSTEM_MAIL_SQL}`;
 const REPLY_HOURS = "nullif((w.reply_deadlines->>c.source_platform)::int, 0)";
 /** Others who had the case open in the last 45 seconds (heartbeat every 15). */
 const PRESENCE_WINDOW = "interval '45 seconds'";

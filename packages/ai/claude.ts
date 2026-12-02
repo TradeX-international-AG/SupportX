@@ -1,7 +1,13 @@
 import Anthropic from "@anthropic-ai/sdk";
-import type { AiProvider, PolishInput, Proposal, ProposalInput } from "../core/contracts.ts";
+import type { AiProvider, Digest, DigestInput, PolishInput, Proposal, ProposalInput } from "../core/contracts.ts";
+import { z } from "zod";
 import { parseProposal, proposalJsonSchema } from "./proposal-schema.ts";
-import { POLISH_PROMPT, PROMPT_VERSION, renderCaseInput, renderPolishInput, SYSTEM_PROMPT } from "./prompt.ts";
+import { DIGEST_PROMPT, digestJsonSchema, POLISH_PROMPT, PROMPT_VERSION, renderCaseInput, renderDigestInput, renderPolishInput, SYSTEM_PROMPT } from "./prompt.ts";
+
+const digestSchema = z.object({
+  overview: z.string().max(4000),
+  groups: z.array(z.object({ title: z.string().max(300), summary: z.string().max(2000), important: z.boolean(), reason: z.string().max(600), refs: z.array(z.string().max(10)).max(500) })).max(200),
+});
 
 export interface ClaudeConfig {
   apiKey: string;
@@ -91,6 +97,30 @@ export class ClaudeProvider implements AiProvider {
     const text = response.content.flatMap((block) => (block.type === "text" ? [block.text] : [])).join("").trim();
     if (!text) throw new AiProviderError("Claude hat keinen Text geliefert.", true);
     return text;
+  }
+
+  /** Overview of advertising or system mails, grouped, with what needs a person. */
+  async digest(input: DigestInput): Promise<Digest> {
+    let response;
+    try {
+      response = await this.#client.messages.create({
+        model: this.#config.model,
+        max_tokens: 8000,
+        output_config: { effort: "low", format: { type: "json_schema", schema: digestJsonSchema } },
+        system: DIGEST_PROMPT,
+        messages: [{ role: "user", content: renderDigestInput(input) }],
+      });
+    } catch (error) {
+      throw providerError(error);
+    }
+    if (response.stop_reason === "refusal") throw new AiProviderError("Claude hat die Anfrage abgelehnt.", false);
+    if (response.stop_reason === "max_tokens") throw new AiProviderError("Zusammenfassung zu lang abgeschnitten.", true);
+    const text = response.content.flatMap((block) => (block.type === "text" ? [block.text] : [])).join("");
+    try {
+      return digestSchema.parse(JSON.parse(text));
+    } catch (error) {
+      throw new AiProviderError(`Claude-Zusammenfassung entspricht nicht dem Schema: ${(error as Error).message.slice(0, 300)}`, true);
+    }
   }
 }
 

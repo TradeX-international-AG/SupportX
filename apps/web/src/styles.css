@@ -299,7 +299,7 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; width: 1
 .report .settings-title h2 { margin: 0; }
 
 .deadline-bar { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding-top: 0; }
-.close-all { display: flex; align-items: center; gap: 10px; padding-top: 0; }
+.close-all { display: flex; align-items: center; gap: 10px; padding-top: 0; flex-wrap: wrap; }
 .ok-text { color: var(--ok); }
 .fetch-status { display: grid; gap: 2px; padding-top: 0; }
 .fetch-status .row { justify-content: space-between; gap: 8px; }
@@ -390,7 +390,7 @@ button.pattern-choice code { font-family: var(--mono); font-size: 12px; color: v
 .refund-row.done .refund-number, .refund-row.done .refund-items li, .refund-row.done .refund-kind, .refund-row.done .refund-sum { text-decoration: line-through; text-decoration-color: var(--muted); }
 .full-refund { align-self: flex-start; margin: 4px 0 8px; }
 .resolve-at { margin: 6px 0 0; max-width: 34em; }
-.refund-items { display: flex; flex-direction: column; gap: 10px; } .refund-item { border-top: 1px solid var(--line, #e5e5e5); padding-top: 8px; } .refund-item input { width: 8em; } input.invalid { border-color: var(--bad); }
+.refund-items { display: flex; flex-direction: column; gap: 10px; } .refund-item { border-top: 1px solid var(--line); padding-top: 8px; } .refund-item input { width: 8em; } input.invalid { border-color: var(--bad); }
 .pct-input { width: 5em; }
 .percent-refund { align-items: center; gap: 6px; margin: 0 0 2px; }
 .percent-refund .pct-field { align-items: center; gap: 4px; margin: 0; }
@@ -416,3 +416,9 @@ button.pattern-choice code { font-family: var(--mono); font-size: 12px; color: v
 .line-stock.warn { color: var(--warn); background: var(--warn-bg); border-color: transparent; }
 .line-stock.muted { color: var(--muted); }
 .line-article { margin-left: 8px; white-space: nowrap; }
+.tab-digest { padding: 24px; max-width: 820px; }
+.tab-digest h3 { margin-top: 20px; }
+.digest-group { border-top: 1px solid var(--line); padding: 10px 0; }
+.digest-group p { margin: 4px 0; }
+.digest-group.important { border-left: 3px solid var(--warn); padding-left: 10px; }
+.digest-group ul { margin: 6px 0 0; padding-left: 18px; }

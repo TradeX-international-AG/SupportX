@@ -13,6 +13,7 @@ import { deleteSnippet, listSnippets, saveSnippet } from "../../packages/service
 import { addTeamMember, listTeam, removeTeamMember, setTeamPassword, setTeamRole } from "../../packages/services/team.ts";
 import { setAutomation, setCaseTopic } from "../../packages/services/automation.ts";
 import { forgetReplyExamples } from "../../packages/services/learning.ts";
+import { digestAndCloseTab, listTabDigests } from "../../packages/services/digests.ts";
 import { addNote, assign, closeAllInTab, caseCounts, checkWorkspaceAiKey, deleteCategoryRule, setCategoryRuleCategory, exportCasesCsv, getCase, getSettings, leavePresence, listCases, setCaseCategory, previewSubjectPattern, touchPresence, setOutcome, setStatus, setSetupConfirmation, setWorkspaceAiKey, updateWorkspaceSettings, type CaseFilter } from "../../packages/services/cases.ts";
 import {
   addRoutingRule,
@@ -264,6 +265,14 @@ export async function buildServer(ctx: AppContext, opts: { logger?: boolean; eba
     const body = parse(z.object({ status: z.string(), snoozeUntil: z.string().max(40).nullable().optional() }), req.body);
     await setStatus(ctx, await actor(req), (req.params as { id: string }).id, body.status, body.snoozeUntil);
     return { ok: true };
+  });
+  app.post("/api/w/:ws/cases/digest-and-close", async (req) => {
+    const body = parse(z.object({ filter: z.enum(["info", "orders"]), upTo: z.string().max(40) }), req.body);
+    return digestAndCloseTab(ctx, await actor(req), body.filter, body.upTo);
+  });
+  app.get("/api/w/:ws/digests", async (req) => {
+    const tab = parse(z.enum(["info", "orders"]), (req.query as { tab?: string }).tab);
+    return { digests: await listTabDigests(ctx, await actor(req), tab) };
   });
   app.post("/api/w/:ws/cases/close-all", async (req) => {
     const body = parse(z.object({ filter: z.enum(["info", "orders"]), upTo: z.string().max(40) }), req.body);

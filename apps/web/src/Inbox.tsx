@@ -6,6 +6,7 @@ import { FetchStatus } from "./FetchStatus.tsx";
 import { PlatformIcon } from "./PlatformIcon.tsx";
 import { deadlineState } from "../../../packages/core/deadline.ts";
 import { isSystemMail, systemMailLabel } from "../../../packages/core/order-notice.ts";
+import { TabDigestView, type TabDigest } from "./TabDigest.tsx";
 
 type Role = "owner" | "agent" | "viewer";
 
@@ -132,6 +133,35 @@ export function Inbox({ workspaceId, role, openCase }: { workspaceId: string; ro
       setClosing(false);
     }
   };
+  // "Zusammenfassung erstellen und schließen": overview of the tab, unimportant mails closed, important ones stay open.
+  const [digest, setDigest] = useState<{ data: TabDigest; fresh: boolean } | null>(null);
+  const [digesting, setDigesting] = useState(false);
+  useEffect(() => {
+    setDigest(null);
+    if (filter !== "info" && filter !== "orders") return;
+    let stale = false;
+    api<{ digests: TabDigest[] }>("GET", `/api/w/${workspaceId}/digests?tab=${filter}`)
+      .then((r) => { if (!stale && r.digests[0]) setDigest({ data: r.digests[0], fresh: false }); })
+      .catch(() => undefined);
+    return () => { stale = true; };
+  }, [workspaceId, filter]);
+  const digestAndClose = async (tab: "info" | "orders") => {
+    const upTo = cases.reduce((m, c) => (c.last_message_at && c.last_message_at > m ? c.last_message_at : m), "1970-01-01T00:00:00.000Z");
+    setDigesting(true);
+    setClosedNote(null);
+    try {
+      const r = await api<TabDigest>("POST", `/api/w/${workspaceId}/cases/digest-and-close`, { filter: tab, upTo });
+      setDigest({ data: r, fresh: true });
+      setSelected(null);
+      setPicked([]);
+      await load();
+      setClosedNote(`${r.closedCount} erledigt${r.keptOpenCount ? `, ${r.keptOpenCount} wichtig und offen gelassen` : ""}.`);
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setDigesting(false);
+    }
+  };
   const urgent = counts?.urgent ?? 0;
   const [notify, setNotify] = useState(() => {
     try { return localStorage.getItem("supportx.notifyDeadline") === "1" && typeof Notification !== "undefined" && Notification.permission === "granted"; } catch { return false; }
@@ -201,9 +231,11 @@ export function Inbox({ workspaceId, role, openCase }: { workspaceId: string; ro
         {query && <p className="muted small pad">{cases.length === 200 ? "Mehr als 200" : cases.length} {cases.length === 1 ? "Treffer" : "Treffer"} für „{query}“ in allen Fällen. <button className="link" onClick={() => setSearch("")}>Suche löschen</button></p>}
         {!query && filter === "orders" && <p className="muted small pad">Automatische Meldungen von Marktplätzen, Shops und angebundenen Systemen: neue Aufträge, Rückerstattungen und Rücksendungen, Fehler beim Abgleich, unzustellbare Mails. Sie bekommen keinen Antwortentwurf. Ist eine Kundenanfrage dabei, im Fall auf „Ist eine Kundenanfrage“ klicken.</p>}
         {!query && filter === "info" && <p className="muted small pad">Newsletter, Aktionen und Partner-Infos. Sie bekommen keinen Antwortentwurf. Ist eine Kundenanfrage dabei, im Fall auf „Ist eine Kundenanfrage“ klicken.</p>}
-        {!query && (filter === "info" || filter === "orders") && role !== "viewer" && (cases.length > 0 || closedNote) && (
+        {!query && (filter === "info" || filter === "orders") && role !== "viewer" && (cases.length > 0 || closedNote || digest) && (
           <div className="close-all pad">
-            {cases.length > 0 && <button className="ghost" disabled={closing} onClick={() => void closeAll(filter)}>{closing ? "Wird erledigt …" : "Alle erledigt"}</button>}
+            {cases.length > 0 && <button className="primary" disabled={digesting || closing} onClick={() => void digestAndClose(filter)} title="Fasst alle Mails dieses Reiters kurz zusammen, erledigt sie und lässt offen, was wichtig aussieht">{digesting ? "Wird zusammengefasst …" : "Zusammenfassung erstellen und schließen"}</button>}
+            {cases.length > 0 && <button className="ghost" disabled={closing || digesting} onClick={() => void closeAll(filter)}>{closing ? "Wird erledigt …" : "Alle erledigt"}</button>}
+            {digest && selected && <button className="link" onClick={() => setSelected(null)}>Zusammenfassung zeigen</button>}
             {closedNote && <span className="small ok-text">{closedNote}</span>}
           </div>
         )}
@@ -244,7 +276,9 @@ export function Inbox({ workspaceId, role, openCase }: { workspaceId: string; ro
       </aside>
       <main className="case-detail">
         {picked.length > 0 ? <BatchApprove workspaceId={workspaceId} ids={picked} onDone={load} onOpen={(id) => { setPicked([]); setSelected(id); }} onClear={() => setPicked([])} />
-          : selected ? <CaseView key={selected} workspaceId={workspaceId} caseId={selected} role={role} onChanged={load} onOpenCase={setSelected} /> : <div className="center muted">Fall auswählen</div>}
+          : selected ? <CaseView key={selected} workspaceId={workspaceId} caseId={selected} role={role} onChanged={load} onOpenCase={setSelected} />
+          : digest && (filter === "info" || filter === "orders") && !query ? <TabDigestView digest={digest.data} latest={digest.fresh} onOpen={setSelected} />
+          : <div className="center muted">Fall auswählen</div>}
       </main>
     </div>
   );

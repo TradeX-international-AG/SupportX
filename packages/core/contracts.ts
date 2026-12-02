@@ -482,6 +482,35 @@ export interface Proposal {
   damageAssessment?: DamageAssessment | null;
 }
 
+/** One mail of a "Zusammenfassung erstellen und schließen" run (advertising or system mails). */
+export interface DigestMail {
+  /** Short reference ("m1", "m2", …); the model answers with these, never with ids. */
+  ref: string;
+  from: string;
+  subject: string;
+  receivedAt: string;
+  /** Beginning of the newest mail text, already shortened. */
+  text: string;
+}
+export interface DigestInput {
+  tab: "info" | "system";
+  mails: ReadonlyArray<DigestMail>;
+}
+export interface DigestGroup {
+  title: string;
+  summary: string;
+  /** Needs a person: stays open instead of being closed with the rest. */
+  important: boolean;
+  /** Why it is important (empty if not). */
+  reason: string;
+  refs: string[];
+}
+export interface Digest {
+  /** Two or three sentences: what was reported overall. */
+  overview: string;
+  groups: DigestGroup[];
+}
+
 export interface AiProvider {
   readonly id: string;
   readonly model: string;
@@ -491,4 +520,6 @@ export interface AiProvider {
   propose(input: ProposalInput): Promise<Proposal>;
   /** Rewrite a person's text friendly and customer-oriented; only providers with a language model offer it. */
   polish?(input: PolishInput): Promise<string>;
+  /** Overview of many advertising or system mails; only providers with a language model offer it. */
+  digest?(input: DigestInput): Promise<Digest>;
 }
