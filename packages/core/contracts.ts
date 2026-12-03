@@ -201,6 +201,19 @@ export interface OrderCancelResult {
   shipments: ReadonlyArray<{ id: string; number?: string; before?: string; after?: string }>;
 }
 
+/** The order facts a cancellation depends on, read fresh and lean. */
+export interface OrderCancelCheck {
+  orderId: string;
+  orderNumber?: string;
+  status?: string;
+  /** The ERP's own flag that the order is invoiced (weclapp salesOrder.invoiced). */
+  invoiced: boolean;
+  /** Invoices of the order that are not credit notes and not cancelled. */
+  invoiceNumbers: ReadonlyArray<string>;
+  grossAmount?: number;
+  shipments: ReadonlyArray<{ id: string; number?: string; status?: string }>;
+}
+
 // ---------------------------------------------------------------------------
 // Order context
 
@@ -371,6 +384,8 @@ export interface OrderProvider {
    * when the order is invoiced or a shipment is shipped or delivered.
    */
   cancelOrderWithoutInvoice?(orderId: string): Promise<OrderCancelResult>;
+  /** Only what a cancellation needs (order status, invoiced flag, invoices, shipments), in three small reads. Read only. */
+  cancelCheck?(orderId: string): Promise<OrderCancelCheck>;
   /** What a caller must know about the order and where its invoices go (phone hotline). Read only, never stored. */
   callerCheck?(orderId: string): Promise<CallerCheckData>;
   /** The customer's address for a return label (delivery address first). Read only, not stored with the case. */

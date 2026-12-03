@@ -1,11 +1,9 @@
-import type { OrderCancelResult, OrderProvider, OrderRecord } from "../core/contracts.ts";
+import type { OrderCancelCheck, OrderCancelResult, OrderProvider, OrderRecord } from "../core/contracts.ts";
 import { HttpError } from "../connectors/http.ts";
 import { many, one, withTx, type Queryable } from "../storage/db.ts";
 import { audit } from "./audit.ts";
 import { loadErpConnection, orderProviderFor } from "./connections.ts";
 import { requireRole, ServiceError, type Actor, type AppContext } from "./context.ts";
-import { sendableInvoices } from "./invoices.ts";
-import { ALL_ORDERS } from "./matching.ts";
 
 /**
  * Refund before invoicing ("Auftrag stornieren"): when the case's order has no
@@ -20,7 +18,7 @@ const PENDING_STALE_MS = 5 * 60_000;
 const SHIPPED = new Set(["SHIPPED", "IN_ROUTE", "DELIVERED"]);
 const FINAL = new Set(["CANCELLED", "CLOSED", "MANUALLY_CLOSED"]);
 
-type Canceller = Required<Pick<OrderProvider, "cancelOrderWithoutInvoice">>;
+type Canceller = Required<Pick<OrderProvider, "cancelOrderWithoutInvoice" | "cancelCheck">>;
 
 function humanOnly(actor: Actor): asserts actor is Extract<Actor, { type: "user" }> {
   if (actor.type !== "user") throw new ServiceError(403, "FORBIDDEN", "Einen Auftrag storniert nur ein Mensch, nie eine Automatik.");
@@ -37,17 +35,20 @@ async function provider(ctx: AppContext, ws: string): Promise<OrderProvider & Ca
   if (!erp) throw new ServiceError(409, "NO_ERP", "Keine weclapp-Verbindung eingerichtet.");
   if (!erp.credit_notes_enabled) throw new ServiceError(409, "REFUNDS_OFF", "Erstattungen in weclapp sind nicht freigeschaltet. Der Inhaber schaltet sie in den Einstellungen bei weclapp ein.");
   const p = await orderProviderFor(ctx, ctx.db, erp);
-  if (!p.cancelOrderWithoutInvoice) throw new ServiceError(409, "NOT_SUPPORTED", "Diese Warenwirtschaft kann keine Aufträge stornieren.");
+  if (!p.cancelOrderWithoutInvoice || !p.cancelCheck) throw new ServiceError(409, "NOT_SUPPORTED", "Diese Warenwirtschaft kann keine Aufträge stornieren.");
   return p as OrderProvider & Canceller;
 }
 
-async function freshOrder(ctx: AppContext, ws: string, conversationId: string, p: OrderProvider): Promise<OrderRecord> {
+/** The case's order, read fresh but lean: only what a cancellation depends on. */
+async function freshCheck(ctx: AppContext, ws: string, conversationId: string, p: OrderProvider & Canceller): Promise<OrderCancelCheck> {
   const link = await one<{ status: string; snapshot: OrderRecord | null }>(ctx.db, "SELECT status, snapshot FROM order_links WHERE workspace_id = $1 AND conversation_id = $2 AND is_current", [ws, conversationId]);
   if (!link || link.status !== "unique" || !link.snapshot) throw new ServiceError(409, "ORDER_NOT_UNIQUE", "Es ist keine Bestellung eindeutig zugeordnet. Bitte erst rechts unter „Bestellung in weclapp“ zuordnen.");
-  const fresh = await p.getOrder(link.snapshot.id, ALL_ORDERS);
-  if (fresh.status === "error") throw new ServiceError(502, "ERP_ERROR", `weclapp ist gerade nicht erreichbar: ${fresh.error}`);
-  if (fresh.status !== "unique") throw new ServiceError(409, "ORDER_NOT_UNIQUE", "Die zugeordnete Bestellung ist in weclapp nicht mehr zu finden.");
-  return fresh.order;
+  try {
+    return await p.cancelCheck(link.snapshot.id);
+  } catch (error) {
+    if (error instanceof HttpError && error.status === 404) throw new ServiceError(409, "ORDER_NOT_UNIQUE", "Die zugeordnete Bestellung ist in weclapp nicht mehr zu finden.");
+    throw new ServiceError(502, "ERP_ERROR", `weclapp antwortet gerade nicht: ${(error as Error).message}. Bitte gleich noch einmal versuchen.`);
+  }
 }
 
 export interface OrderCancelView {
@@ -63,11 +64,11 @@ export interface OrderCancelView {
 }
 
 /** Why an order cannot be cancelled from the case, or undefined. Pure, for UI and server. */
-export function cancelBlocker(order: OrderRecord): string | undefined {
-  if (sendableInvoices(order).length) return "Zu diesem Auftrag gibt es eine Rechnung. Bitte eine Gutschrift anlegen statt zu stornieren.";
+export function cancelBlocker(order: OrderCancelCheck): string | undefined {
+  if (order.invoiceNumbers.length || order.invoiced) return `Zu diesem Auftrag gibt es eine Rechnung${order.invoiceNumbers.length ? ` (${order.invoiceNumbers.join(", ")})` : ""}. Bitte eine Gutschrift anlegen statt zu stornieren.`;
   if (order.status && FINAL.has(order.status)) return `Der Auftrag ist in weclapp schon ${order.status === "CANCELLED" ? "storniert" : "abgeschlossen"}.`;
-  const gone = order.shipments.filter((s) => SHIPPED.has(s.erpStatus ?? ""));
-  if (gone.length) return `Lieferung ${gone.map((s) => s.shipmentNumber ?? s.id).join(", ")} ist laut weclapp schon versendet. Bitte über Retoure und Gutschrift.`;
+  const gone = order.shipments.filter((s) => SHIPPED.has(s.status ?? ""));
+  if (gone.length) return `Lieferung ${gone.map((s) => s.number ?? s.id).join(", ")} ist laut weclapp schon versendet. Bitte über Retoure und Gutschrift.`;
   return undefined;
 }
 
@@ -76,13 +77,8 @@ export async function lookupOrderCancel(ctx: AppContext, actor: Actor, conversat
   humanOnly(actor);
   await assertCase(ctx.db, actor.workspaceId, conversationId);
   const p = await provider(ctx, actor.workspaceId);
-  const order = await freshOrder(ctx, actor.workspaceId, conversationId, p);
-  return {
-    orderId: order.id, orderNumber: order.orderNumber, orderNumberAtCustomer: order.orderNumberAtCustomer, status: order.status,
-    grossAmount: order.grossAmount, currency: order.currency,
-    shipments: order.shipments.map((s) => ({ id: s.id, number: s.shipmentNumber, status: s.erpStatus })),
-    blocked: cancelBlocker(order),
-  };
+  const order = await freshCheck(ctx, actor.workspaceId, conversationId, p);
+  return { orderId: order.orderId, orderNumber: order.orderNumber, status: order.status, grossAmount: order.grossAmount, shipments: [...order.shipments], blocked: cancelBlocker(order) };
 }
 
 export interface CancelOrderResult {
@@ -100,31 +96,31 @@ export async function cancelCaseOrder(ctx: AppContext, actor: Actor, conversatio
   if (input.confirm !== true) throw new ServiceError(400, "CONFIRM_REQUIRED", "Bitte das Stornieren im Dialog bestätigen.");
   await assertCase(ctx.db, actor.workspaceId, conversationId);
   const p = await provider(ctx, actor.workspaceId);
-  const order = await freshOrder(ctx, actor.workspaceId, conversationId, p);
-  if (order.id !== input.orderId) throw new ServiceError(409, "ORDER_CHANGED", "Dem Fall ist inzwischen ein anderer Auftrag zugeordnet. Bitte neu prüfen.");
+  const order = await freshCheck(ctx, actor.workspaceId, conversationId, p);
+  if (order.orderId !== input.orderId) throw new ServiceError(409, "ORDER_CHANGED", "Dem Fall ist inzwischen ein anderer Auftrag zugeordnet. Bitte neu prüfen.");
   const blocked = cancelBlocker(order);
   if (blocked) throw new ServiceError(409, "NOT_CANCELLABLE", blocked);
 
   const id = await withTx(ctx.db, async (tx) => {
-    await tx.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`cancel:${actor.workspaceId}:${order.id}`]);
+    await tx.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`cancel:${actor.workspaceId}:${order.orderId}`]);
     await tx.query(
       "UPDATE erp_order_cancellations SET state = 'uncertain', error = 'Keine Antwort erhalten (Abbruch).', finished_at = now() WHERE workspace_id = $1 AND order_id = $2 AND state = 'pending' AND created_at < $3",
-      [actor.workspaceId, order.id, new Date(ctx.now().getTime() - PENDING_STALE_MS)],
+      [actor.workspaceId, order.orderId, new Date(ctx.now().getTime() - PENDING_STALE_MS)],
     );
-    const open = await one<{ state: string }>(tx, "SELECT state FROM erp_order_cancellations WHERE workspace_id = $1 AND order_id = $2 AND state IN ('pending','uncertain','cancelled')", [actor.workspaceId, order.id]);
+    const open = await one<{ state: string }>(tx, "SELECT state FROM erp_order_cancellations WHERE workspace_id = $1 AND order_id = $2 AND state IN ('pending','uncertain','cancelled')", [actor.workspaceId, order.orderId]);
     if (open?.state === "uncertain") throw new ServiceError(409, "UNCERTAIN", "Ein früheres Stornieren dieses Auftrags ist unklar. Bitte zuerst in weclapp nachsehen und es im Fall als geprüft markieren.");
     if (open?.state === "pending") throw new ServiceError(409, "IN_PROGRESS", "Dieser Auftrag wird gerade schon storniert.");
     if (open) throw new ServiceError(409, "ALREADY_CANCELLED", "Dieser Auftrag wurde aus SupportX schon storniert.");
     const res = await tx.query<{ id: string }>(
       `INSERT INTO erp_order_cancellations (workspace_id, conversation_id, order_id, order_number, state, requested_by) VALUES ($1, $2, $3, $4, 'pending', $5) RETURNING id`,
-      [actor.workspaceId, conversationId, order.id, order.orderNumber ?? null, actor.userId],
+      [actor.workspaceId, conversationId, order.orderId, order.orderNumber ?? null, actor.userId],
     );
     return res.rows[0]!.id;
   });
 
   let result: CancelOrderResult;
   try {
-    const r = await p.cancelOrderWithoutInvoice(order.id);
+    const r = await p.cancelOrderWithoutInvoice(order.orderId);
     const ok = r.orderStatus === "CANCELLED" && r.shipments.every((s) => s.after === "CANCELLED");
     result = {
       id, state: ok ? "cancelled" : "needs_review", orderNumber: r.orderNumber ?? order.orderNumber, orderStatus: r.orderStatus, shipments: r.shipments,

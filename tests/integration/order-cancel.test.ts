@@ -45,7 +45,11 @@ describe("Erstattung ohne Rechnung: Auftrag und Lieferung in weclapp stornieren"
   it("cancels the open shipments first, then the order, and puts the case on the refund list", async () => {
     const { h, s, caseId } = await setup();
     await setCreditNotesEnabled(h.ctx, s.owner, true);
+    const before = h.weclapp.requests.length;
     const view = await lookupOrderCancel(h.ctx, s.agent, caseId);
+    const reads = h.weclapp.requests.slice(before);
+    assert.equal(reads.length, 3, `lean check: order, shipments, invoices (${reads.join(", ")})`);
+    assert.ok(!reads.some((r) => /article|warehouseStock|incomingGoods/.test(r)), "no article, stock or return reads");
     assert.equal(view.blocked, undefined);
     assert.equal(view.orderNumber, "AU-10001");
     assert.deepEqual(view.shipments.map((x) => x.number), ["LS-5001", "LS-5002"]);
@@ -95,6 +99,13 @@ describe("Erstattung ohne Rechnung: Auftrag und Lieferung in weclapp stornieren"
     const { h, s, caseId } = await setup();
     await setCreditNotesEnabled(h.ctx, s.owner, true);
     h.weclapp.data.salesOrder.find((o) => o.id === "so-amz-1")!.invoiced = true;
+    assert.match((await lookupOrderCancel(h.ctx, s.agent, caseId)).blocked!, /Rechnung/);
+    await code(cancelCaseOrder(h.ctx, s.agent, caseId, { confirm: true, orderId: "so-amz-1" }), "NOT_CANCELLABLE");
+    h.weclapp.data.salesOrder.find((o) => o.id === "so-amz-1")!.invoiced = false;
+    // Invoiced between the check and the write: the adapter checks again and writes nothing.
+    const order = h.weclapp.data.salesOrder.find((o) => o.id === "so-amz-1")!;
+    let gets = 0;
+    Object.defineProperty(order, "invoiced", { get: () => ++gets > 1, configurable: true, enumerable: true });
     const r = await cancelCaseOrder(h.ctx, s.agent, caseId, { confirm: true, orderId: "so-amz-1" });
     assert.equal(r.state, "failed");
     assert.match(r.error!, /schon berechnet/);

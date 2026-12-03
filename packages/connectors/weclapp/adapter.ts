@@ -5,6 +5,7 @@ import type {
   CreditSourceInvoice,
   InvoiceFact,
   OrderLineFact,
+  OrderCancelCheck,
   OrderCancelResult,
   OrderLookupResult,
   OrderProvider,
@@ -786,6 +787,31 @@ export class WeclappOrderProvider implements OrderProvider {
     } catch (error) {
       return { ...base, grossCents: cents(note.grossAmount), adjusted: false, adjustError: (error as Error).message };
     }
+  }
+
+  /**
+   * The facts a cancellation needs, in three small reads instead of the full
+   * order lookup (articles, stock, returns): the order by id, its shipments and
+   * its invoices. The slow full lookup timed out on the live tenant (15 s).
+   */
+  async cancelCheck(orderId: string): Promise<OrderCancelCheck> {
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(orderId)) throw new Error("Ungültige Auftrags-ID.");
+    const [order, shipments, invoices] = await Promise.all([
+      this.#call("GET", `salesOrder/id/${encodeURIComponent(orderId)}`),
+      this.#get("shipment", { "mainSalesOrderId-eq": orderId, pageSize: "100" }),
+      this.#tryGet("salesInvoice", { "salesOrders.id-eq": orderId, pageSize: "100" }, []),
+    ]);
+    return {
+      orderId,
+      orderNumber: str(order.orderNumber),
+      status: str(order.status),
+      invoiced: order.invoiced === true,
+      invoiceNumbers: invoices
+        .filter((inv) => orderIdsOf(inv).includes(orderId) && str(inv.salesInvoiceType) !== "CREDIT_NOTE" && str(inv.status) !== "CANCELLED")
+        .map((inv) => str(inv.invoiceNumber) ?? String(inv.id)),
+      grossAmount: num(order.grossAmount),
+      shipments: shipments.filter((sh) => belongsToOrder(sh, orderId)).map((sh) => ({ id: String(sh.id), number: str(sh.shipmentNumber), status: str(sh.status) })),
+    };
   }
 
   /**
