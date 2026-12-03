@@ -75,10 +75,10 @@ export function CreditNoteCard({ base, caseId, notes, canEdit, onDone }: { base:
       lines: parsed.filter((x) => x.c > 0).map((x) => ({ itemId: x.item.id, amount: amounts[x.item.id]! })),
     });
     const no = r.creditNoteNumber ? ` ${r.creditNoteNumber}` : "";
-    if (r.state === "created") setNotice({ tone: "ok", text: `Gutschrift${no} liegt als Entwurf in weclapp. Bitte dort prüfen und buchen, dann auf der Erstattungsliste abhaken.` });
+    if (r.state === "created") setNotice({ tone: "ok", text: `Fertig: Gutschrift-Entwurf${no} liegt in weclapp. Nächster Schritt: in weclapp prüfen und buchen, dann auf der Erstattungsliste abhaken.` });
     else if (r.state === "needs_review") setNotice({ tone: "warn", text: `Gutschrift${no} ist in weclapp angelegt. ${r.error ?? ""}` });
     else if (r.state === "uncertain") setNotice({ tone: "warn", text: "Keine Antwort von weclapp. Bitte in weclapp nachsehen, ob die Gutschrift angelegt wurde, bevor du es noch einmal versuchst." });
-    else setNotice({ tone: "bad", text: `Nicht angelegt: ${r.error ?? "unbekannter Fehler"}` });
+    else setNotice({ tone: "bad", text: `Nicht angelegt, in weclapp hat sich nichts geändert. Grund: ${r.error ?? "unbekannt"}` });
     setInvoices(null);
     onDone();
   }); };
@@ -91,8 +91,8 @@ export function CreditNoteCard({ base, caseId, notes, canEdit, onDone }: { base:
   return (
     <section className="card">
       <h3>Gutschrift in weclapp</h3>
-      <p className="muted small">Bereitet die Gutschrift zur Rechnung vor, mit den Beträgen aus der Erstattung. weclapp legt sie als Entwurf an; gebucht wird in weclapp.</p>
-      {canEdit && <div className="row"><button onClick={() => void lookup()} disabled={busy}>Gutschrift vorbereiten</button></div>}
+      <p className="muted small">Trägt eine Erstattung in weclapp ein. Dabei fließt kein Geld: das Geld zahlt der Marktplatz (oder du) zurück. SupportX legt die Gutschrift nur als Entwurf an. Fertig ist sie erst, wenn du sie in weclapp buchst.</p>
+      {canEdit && !invoices && <div className="row"><button onClick={() => void lookup()} disabled={busy}>{busy ? "Rechnung wird geladen …" : "Gutschrift ausfüllen"}</button></div>}
       {error && <p className="notice bad small">{error}</p>}
       {notice && <p className={`notice ${notice.tone} small`}>{notice.text}</p>}
       {invoices && inv && (
@@ -114,7 +114,7 @@ export function CreditNoteCard({ base, caseId, notes, canEdit, onDone }: { base:
               <div key={i.id} className="refund-item">
                 <div><strong>{i.quantity} × {i.title}</strong></div>
                 <div className="muted small">{i.articleNumber ? `Art.-Nr. ${i.articleNumber} · ` : ""}Rechnung {formatCents(i.grossCents, cur)}</div>
-                <label className="small">Gutschrift brutto
+                <label className="small">Davon gutschreiben (€, brutto)
                   <input className={bad ? "invalid" : ""} inputMode="decimal" value={amounts[i.id] ?? ""} disabled={!canEdit} placeholder={`max. ${input(i.grossCents)}`}
                     onChange={(e) => setAmounts((m) => ({ ...m, [i.id]: e.target.value }))} />
                 </label>
@@ -123,18 +123,19 @@ export function CreditNoteCard({ base, caseId, notes, canEdit, onDone }: { base:
             {inv.shippingGrossCents > 0 && (
               <div className="refund-item">
                 <div><strong>Versand</strong></div>
-                <label className="small">Gutschrift brutto
+                <label className="small">Versand gutschreiben (€, brutto)
                   <input className={shipBad ? "invalid" : ""} inputMode="decimal" value={shipping} disabled={!canEdit} placeholder={`max. ${input(inv.shippingGrossCents)}`} onChange={(e) => setShipping(e.target.value)} />
                 </label>
               </div>
             )}
           </div>
-          {invalid && <p className="small warn-text">{total > left ? "Mehr als von der Rechnung noch offen ist." : "Ein Betrag ist keine Zahl oder höher als in der Rechnung."}</p>}
-          {canEdit && <div className="row"><button className="primary" disabled={busy || !canSend} onClick={() => dialog.current?.showModal()}>{total > 0 ? `Gutschrift über ${formatCents(total, cur)} anlegen …` : "Gutschrift anlegen …"}</button></div>}
+          {invalid && <p className="small warn-text">{total > left ? `Zu viel: von dieser Rechnung sind nur noch ${formatCents(left, cur)} übrig.` : "Ein Betrag ist keine Zahl oder höher als auf der Rechnung."}</p>}
+          {!invalid && !canSend && <p className="small muted">Trag mindestens bei einem Artikel einen Betrag ein.</p>}
+          {canEdit && <div className="row wrap"><button className="primary" disabled={busy || !canSend} onClick={() => dialog.current?.showModal()}>{total > 0 ? `Entwurf über ${formatCents(total, cur)} anlegen …` : "Entwurf anlegen …"}</button><button className="link small" disabled={busy} onClick={() => setInvoices(null)}>Abbrechen</button></div>}
         </div>
       )}
       <dialog ref={dialog} className="confirm-dialog" aria-labelledby={`cn-confirm-${caseId}`}>
-        <h3 id={`cn-confirm-${caseId}`}>{inv ? `Gutschrift über ${formatCents(total, cur)} anlegen?` : "Gutschrift anlegen?"}</h3>
+        <h3 id={`cn-confirm-${caseId}`}>{inv ? `Gutschrift-Entwurf über ${formatCents(total, cur)} anlegen?` : "Gutschrift-Entwurf anlegen?"}</h3>
         {inv && (
           <>
             <p className="small">Zur Rechnung {inv.invoiceNumber ?? inv.id}</p>
@@ -144,7 +145,7 @@ export function CreditNoteCard({ base, caseId, notes, canEdit, onDone }: { base:
             </ul>
           </>
         )}
-        <p className="small">weclapp legt die Gutschrift als Entwurf an. Sie wird erst gebucht, wenn du das in weclapp tust.</p>
+        <p className="small">Das passiert: In weclapp entsteht ein Gutschrift-Entwurf. Er ist noch nicht gebucht, du kannst ihn dort ändern oder löschen. Es fließt kein Geld.</p>
         <div className="row">
           <button className="primary" onClick={send}>Ja, Entwurf anlegen</button>
           <button onClick={() => dialog.current?.close()}>Abbrechen</button>

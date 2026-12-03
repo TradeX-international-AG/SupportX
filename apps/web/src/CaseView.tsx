@@ -478,10 +478,10 @@ export function CaseView({ workspaceId, caseId, role, onChanged, onOpenCase }: {
               onDone={() => { void load(); onChanged(); }}
             />
           )}
-          {data.creditNotesEnabled && (data.orderLink?.status === "unique" || (data.creditNotes?.length ?? 0) > 0) && (
+          {data.creditNotesEnabled && ((data.orderLink?.status === "unique" && hasInvoice(data)) || (data.creditNotes?.length ?? 0) > 0) && (
             <CreditNoteCard key={`cn-${caseId}`} base={base} caseId={caseId} notes={data.creditNotes ?? []} canEdit={canEdit} onDone={() => { void load(); onChanged(); }} />
           )}
-          {data.creditNotesEnabled && ((data.orderLink?.status === "unique" && (data.orderLink.snapshot?.invoices?.length ?? 0) === 0) || (data.orderCancels?.length ?? 0) > 0) && (
+          {data.creditNotesEnabled && ((data.orderLink?.status === "unique" && !hasInvoice(data)) || (data.orderCancels?.length ?? 0) > 0) && (
             <OrderCancelCard key={`oc-${caseId}`} base={base} caseId={caseId} cancels={data.orderCancels ?? []} canEdit={canEdit} onDone={() => { void load(); onChanged(); }} />
           )}
           <Outcome key={`${c.id}:${c.outcome_at ?? ""}`} data={data} canEdit={canEdit} onSave={(outcome, note, amount) => act(() => api("POST", `${base}/cases/${caseId}/outcome`, { outcome, note, ...(amount !== undefined ? { amount } : {}) }), "Gespeichert.")}
@@ -871,7 +871,8 @@ function Outcome({ data, canEdit, onSave, onAddToRefunds }: { data: CaseData; ca
       <h3>Ergebnis</h3>
       <div className="kv"><span>Antwort</span><span>{sent ? `über SupportX gesendet ${fmtDate(sent.dispatched_at ?? sent.created_at)}` : "noch nicht über SupportX gesendet"}</span></div>
       {sent && <p className="muted small">Der Antworttext steht im Verlauf.</p>}
-      <label className="stack small">Was wurde danach gemacht?
+      <p className="muted small">Hier notierst du nur, was passiert ist. Es wird dabei nichts ausgezahlt und nichts in weclapp geändert.</p>
+      <label className="stack small">Was wurde gemacht?
         <select value={c.outcome ?? ""} disabled={!canEdit} onChange={(e) => onSave(e.target.value || null, note)}>
           <option value="">noch offen</option>
           {Object.entries(OUTCOME_LABEL).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
@@ -880,8 +881,8 @@ function Outcome({ data, canEdit, onSave, onAddToRefunds }: { data: CaseData; ca
       {canEdit && (!c.outcome || isRefund || c.outcome === "return") && (
         full ? (
           isFull ? <p className="small ok-text">Voller Betrag erstattet: {full.label} (Bestellsumme laut weclapp).</p>
-            : <button type="button" className="small full-refund" onClick={() => onSave("refund", note, full.text)} title="Setzt „Erstattet“ mit der ganzen Bestellsumme laut weclapp (inkl. Versand) und speichert.">Voller Betrag erstattet ({full.label})</button>
-        ) : data.orderLink?.status === "unique" ? <p className="small muted">Bestellsumme noch nicht abgerufen: „Neu aus weclapp abrufen“ holt sie, dann gibt es hier „Voller Betrag erstattet“.</p> : null
+            : <button type="button" className="small full-refund" onClick={() => onSave("refund", note, full.text)} title="Notiert „Erstattet“ mit der ganzen Bestellsumme laut weclapp (inkl. Versand) und speichert. Zahlt nichts aus.">Notieren: voller Betrag erstattet ({full.label})</button>
+        ) : data.orderLink?.status === "unique" ? <p className="small muted">Die Bestellsumme fehlt noch. Klick oben bei der Bestellung auf „Neu aus weclapp abrufen“, dann kannst du hier „voller Betrag erstattet“ notieren.</p> : null
       )}
       {c.outcome && (
         <form className="outcome-details" onSubmit={(e) => { e.preventDefault(); if (dirty) { onSave(targetOutcome, note, isRefund ? amount.trim() || null : undefined); setPickedPct(null); } }}>
@@ -1015,6 +1016,11 @@ function CloseCase({ data, openQuestion, hasDraft, onClose, onCancel }: { data: 
   );
 }
 
+/** The order has a real invoice (not a credit note, not cancelled): then a credit note fits, otherwise a cancellation. */
+function hasInvoice(data: CaseData): boolean {
+  return (data.orderLink?.snapshot?.invoices ?? []).some((i) => i.type !== "CREDIT_NOTE" && i.status !== "CANCELLED");
+}
+
 /** The case on the refund list: open, done in weclapp, or a button to put it there. */
 function RefundListStatus({ status, canEdit, onAdd }: { status: CaseData["refundList"]; canEdit: boolean; onAdd: () => void }) {
   if (!status) return null;
@@ -1022,13 +1028,13 @@ function RefundListStatus({ status, canEdit, onAdd }: { status: CaseData["refund
   return (
     <div className="refund-list-status small">
       {status.state === "open" && <span className="refund-flag">Erstattungsliste</span>}
-      {status.state === "open" && <span>Steht auf der Erstattungsliste, in weclapp noch nicht abgehakt.</span>}
+      {status.state === "open" && <span>Steht auf der Erstattungsliste (deine Merkliste für Erstattungen). Noch nicht abgehakt.</span>}
       {status.state === "done" && done && (
         <span className="ok-text">Erstattung in weclapp erledigt {fmtDate(done.at)}{done.by ? ` von ${done.by}` : ""}{done.creditNoteNumber ? ` (Gutschrift ${done.creditNoteNumber})` : ""}.</span>
       )}
       {status.state === "none" && canEdit && (
-        <button className="small" onClick={onAdd} title="Für Erstattungen, die in weclapp noch zu machen sind. Bei „Erstattet“ oder „Teilweise erstattet“ geschieht das von selbst.">
-          {status.removed ? "Wieder auf die Erstattungsliste" : "Auf die Erstattungsliste"}
+        <button className="small" onClick={onAdd} title="Die Erstattungsliste ist deine Merkliste für Erstattungen, die noch zu erledigen sind. Bei „Erstattet“ oder „Teilweise erstattet“ kommt der Fall von selbst dorthin.">
+          {status.removed ? "Wieder auf die Merkliste „Erstattungen“" : "Auf die Merkliste „Erstattungen“ setzen"}
         </button>
       )}
     </div>

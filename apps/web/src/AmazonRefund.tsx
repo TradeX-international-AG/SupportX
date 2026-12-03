@@ -114,8 +114,8 @@ export function AmazonRefundCard({ base, caseId, orderIds, suggestedCents, refun
 
   return (
     <section className="card">
-      <h3>Erstattung bei Amazon</h3>
-      <p className="muted small">Gibt Amazon dem Kunden Geld zurück, direkt aus dem Fall. SupportX liest dafür die Bestellung bei Amazon, du trägst je Artikel den Betrag ein und bestätigst die Summe. Mehr als bezahlt geht nicht. Die Gutschrift in weclapp bereitest du danach unten unter „Gutschrift in weclapp“ vor (wenn freigeschaltet) oder machst sie wie bisher.</p>
+      <h3>Geld zurück über Amazon</h3>
+      <p className="muted small">Hier zahlt Amazon dem Kunden echtes Geld zurück. So geht es: Bestellung laden, bei jedem Artikel den Betrag eintragen, bestätigen. Mehr als der Kunde bezahlt hat geht nicht. Danach in weclapp verbuchen: Karte „Gutschrift in weclapp“.</p>
       {canEdit && (
         <div className="stack">
           <label>Amazon-Bestellnummer

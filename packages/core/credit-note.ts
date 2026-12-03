@@ -45,7 +45,7 @@ function spread(items: ReadonlyArray<{ id: string; grossCents: number }>, cents:
 
 export function proposeCreditNote(invoice: CreditSourceInvoice, source: CreditSource): CreditProposal {
   const items = invoice.items.filter((i) => i.grossCents > 0);
-  if (!source) return { lines: Object.fromEntries(items.map((i) => [i.id, i.grossCents])), shippingCents: invoice.shippingGrossCents, note: "Kein Erstattungsbetrag bekannt: die ganze Rechnung ist vorgeschlagen." };
+  if (!source) return { lines: Object.fromEntries(items.map((i) => [i.id, 0])), shippingCents: 0, note: "Noch kein Erstattungsbetrag bekannt. Trag bei jedem Artikel ein, wie viel du gutschreiben willst." };
   if (source.kind === "amount") {
     const lines = spread(items, Math.min(source.cents, invoice.grossCents - invoice.shippingGrossCents));
     const rest = source.cents - Object.values(lines).reduce((s, v) => s + v, 0);

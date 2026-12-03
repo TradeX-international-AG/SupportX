@@ -24,11 +24,12 @@ describe("Gutschrift-Vorschlag", () => {
     assert.match(p.note, /anteilig/);
   });
 
-  it("spreads a plain amount over lines, then shipping; no source = whole invoice", () => {
+  it("spreads a plain amount over lines, then shipping; no source = empty, the person enters the amounts", () => {
     const p = proposeCreditNote(invoice, { kind: "amount", label: "Liste", cents: 4960 });
     assert.deepEqual(p.lines, { a: 2490, b: 1980 });
     assert.equal(p.shippingCents, 490);
-    assert.deepEqual(proposeCreditNote(invoice, null).lines, { a: 2490, b: 1980 });
+    assert.deepEqual(proposeCreditNote(invoice, null).lines, { a: 0, b: 0 });
+    assert.equal(proposeCreditNote(invoice, null).shippingCents, 0);
   });
 
   it("checks the amounts", () => {
