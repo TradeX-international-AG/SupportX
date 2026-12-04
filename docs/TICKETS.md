@@ -1,0 +1,8 @@
+# SupportX Ticket-Board
+
+Nummern kommen aus der gemeinsamen TradeX-Zählung (Ticketnummer + Typbuchstabe).
+Neue Tickets oben anfügen, Status hier pflegen.
+
+| # | Ticket | Status | Rest / Anmerkung |
+|---|---|---|---|
+| 609F | SendX: DHL-Labels per API | ⏳ | Chat: #609F. Neuer Menüpunkt „SendX“: Plenty-Auftrag (Kontra p26911) per Amazon-Nummer suchen, Versandprofil „versichertes Paket“, Paket anlegen, Versand anmelden (offiziell `POST /rest/orders/{id}/shipping/register_shipment`), Label-PDF holen, Mail per Resend an Sperrgutlogistik erst nach Lars’ Klick. Vorarbeit #562O. UX-Entwurf `docs/plans/sendx-609F-ux-entwurf.png`; Bau erst nach Lars’ OK. |
