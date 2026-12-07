@@ -1,7 +1,8 @@
 # #609F SendX: DHL-Labels per plentymarkets-API (Plan, 04.12.2026)
 
-Status: Plan + UX-Entwurf, **noch nichts gebaut**. Bau erst nach Lars' OK zum Bild
-(`docs/plans/sendx-609F-ux-entwurf.png`). Board: `docs/TICKETS.md`.
+Status: UX-Bild von Lars freigegeben (07.12.), **S1–S3 gebaut (0.36.0, Branch `claude/609F-sendx`)**,
+nur gegen Testdoubles getestet. Erster echter register_shipment und erste echte Mail erst auf
+Lars' ausdrückliches Wort. Board: `docs/TICKETS.md`.
 
 ## Ziel
 
@@ -179,3 +180,32 @@ dürfen nichts davon auslösen.
 2. Rechte des plenty-REST-Benutzers freigeben (siehe oben).
 3. Läuft SupportX schon live mit Kontra als plenty-Verbindung? (Im Code nicht sichtbar.)
 4. Resend-API-Key für SupportX selbst eintragen, sobald die Karte da ist.
+
+## Umsetzung (07.12.2026, 0.36.0)
+
+- Routen gegen die offizielle OpenAPI-Datei geprüft (über den Browser gelesen, 07.12.): Typ 2 =
+  SHIPPING_PROFILE bestätigt; `PUT /rest/orders/{id}/properties/{typeId}` ist veraltet, darum
+  `PUT /rest/orders/{id}` mit `properties`. `packageId` beim Paket ist die Pakettyp-ID
+  (`GET /rest/orders/shipping/package_types`), Gewicht in Gramm. `active_shipping_service_providers`
+  liefert „mixed“, Form unbekannt: Code wird defensiv gelesen, im Zweifel per Hand eintragen.
+- Abweichungen vom Entwurf: Label-PDF als `bytea` in `sendx_shipments` (kein Fall dazu);
+  Absender, Empfänger, Betreff, Text, Logistiker-Name sind Einstellungen (generisches Repo, keine
+  festen Adressen im Code); zwei Schalter „Echte Labels“ und „Echter Mailversand“, beide aus bis
+  der Inhaber sie einschaltet; Paketgewicht bestätigt die Person (vorbelegt aus `weightG` der
+  Varianten); `SEND_MODE` gilt nicht für SendX (betrifft nur Kundenantworten).
+- Mail-Abgleich: gleiche Anfrage mit gleichem Idempotency-Key binnen 23 h, sonst Klärung per Hand.
+- Review: getrennter Claude-Subagent (kein Codex in der Cloud), Ergebnis unten.
+
+### Review-Ergebnis
+
+- Runde 1 (FAIL): doppeltes register_shipment nach unklarer Antwort möglich, zweite Mail über
+  den Weg „fehlgeschlagen“, „again“ konnte erneut mailen, hängende Läufe, Auftragstyp, Mailschalter.
+  Alles behoben.
+- Runde 2 (FAIL): „Versand prüfen“ nahm die Mail nicht sauber in Beschlag (Stale-Test lief auf
+  `mail_started_at`), die Hand-Klärung hatte keinen Zustands-Schutz. Behoben mit `mail_claimed_at`
+  und geschütztem UPDATE (409, wenn schon geklärt). Dazu: Zustands-Schutz in „In plenty prüfen“,
+  fehlender Auftragstyp wird abgelehnt, Tests für echte 409, 2xx ohne JSON, Freigabe nach Wartezeit,
+  angemeldet → unklar und gleichzeitige Prüfung. Offen (P3, niedriges Risiko): Doppel-Check der
+  Sendungsnummer läuft vor der Reservierung, nicht in derselben Anweisung.
+- Gates: `npm run typecheck` grün, `npm test` grün (volle Suite vor Runde 2, danach SendX- und
+  plenty-Tests erneut). Alles nur gegen Test-Doubles.

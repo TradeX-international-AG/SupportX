@@ -673,7 +673,7 @@ export async function buildServer(ctx: AppContext, opts: { logger?: boolean; eba
   app.get("/api/w/:ws/sendx/settings", async (req) => getSendxSettings(ctx, await actor(req)));
   app.put("/api/w/:ws/sendx/settings", async (req) => {
     const body = parse(z.object({
-      resendApiKey: z.string().max(300).optional(), resendApiUrl: z.string().max(300).optional(), fromAddress: z.string().max(254).optional(), fromName: z.string().max(100).optional(),
+      resendApiKey: z.string().max(300).optional(), resendApiUrl: z.string().max(300).optional(), fromAddress: z.string().max(254).optional(), fromName: z.string().max(100).optional(), partnerName: z.string().max(60).optional(),
       recipients: z.string().max(2000).optional(), subjectTemplate: z.string().max(300).optional(), bodyTemplate: z.string().max(4000).optional(),
       shippingProfileId: z.string().max(20).optional(), shippingProfileName: z.string().max(200).optional(), providerCode: z.string().max(100).optional(),
       packageTypeId: z.string().max(20).optional(), packageTypeName: z.string().max(200).optional(), statusAfter: z.string().max(10).optional(),
@@ -689,7 +689,7 @@ export async function buildServer(ctx: AppContext, opts: { logger?: boolean; eba
   app.post("/api/w/:ws/sendx/check", async (req) => checkSendx(ctx, await actor(req)));
   app.post("/api/w/:ws/sendx/find", async (req) => findSendxOrder(ctx, await actor(req), parse(z.object({ externalOrderId: z.string().max(60), erpOrderId: z.string().max(12).optional() }), req.body)));
   app.post("/api/w/:ws/sendx/labels", async (req) => createSendxLabel(ctx, await actor(req), parse(z.object({ externalOrderId: z.string().max(60), erpOrderId: z.string().max(12), weightKg: z.union([z.string().max(12), z.number()]), again: z.boolean().optional() }), req.body)));
-  app.post("/api/w/:ws/sendx/shipments/:id/reconcile", async (req) => reconcileSendxShipment(ctx, await actor(req), (req.params as { id: string }).id));
+  app.post("/api/w/:ws/sendx/shipments/:id/reconcile", async (req) => reconcileSendxShipment(ctx, await actor(req), (req.params as { id: string }).id, parse(z.object({ notRegistered: z.boolean().optional() }), req.body ?? {})));
   app.get("/api/w/:ws/sendx/shipments/:id/mail", async (req) => previewSendxMail(ctx, await actor(req), (req.params as { id: string }).id));
   app.post("/api/w/:ws/sendx/shipments/:id/mail", async (req) => sendSendxMail(ctx, await actor(req), (req.params as { id: string }).id, parse(z.object({ confirm: z.boolean(), text: z.string().max(8000).optional() }), req.body)));
   app.post("/api/w/:ws/sendx/shipments/:id/mail/resolve", async (req) => reconcileSendxMail(ctx, await actor(req), (req.params as { id: string }).id, parse(z.object({ action: z.enum(["check", "was_sent", "was_not_sent"]) }), req.body)));

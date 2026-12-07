@@ -422,3 +422,35 @@ button.pattern-choice code { font-family: var(--mono); font-size: 12px; color: v
 .digest-group p { margin: 4px 0; }
 .digest-group.important { border-left: 3px solid var(--warn); padding-left: 10px; }
 .digest-group ul { margin: 6px 0 0; padding-left: 18px; }
+
+/* SendX (#609F): three steps on the left, last shipments and prerequisites on the right. */
+.sendx { display: grid; grid-template-columns: minmax(0, 1fr) 360px; gap: 24px; max-width: 1240px; margin: 0 auto; padding: 24px 20px 48px; align-items: start; }
+.sendx-main { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+.sendx-main > div > p { margin: 4px 0 0; }
+.sendx-title { margin: 0; font-size: 24px; letter-spacing: -.01em; }
+.sendx-side { display: flex; flex-direction: column; gap: 16px; }
+.sendx-side .label { margin: 0 0 10px; }
+.sendx-step-head { display: flex; align-items: center; gap: 12px; margin-bottom: 12px; }
+.sendx-step-head h3 { margin: 0; font-family: var(--sans); font-size: 18px; font-weight: 600; letter-spacing: -.01em; text-transform: none; color: var(--text); }
+.sendx-step.active { border-color: var(--text); }
+.sendx-n { display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; font-family: var(--mono); font-size: 13px; border: 1px solid var(--text); color: var(--text); background: var(--card); }
+.sendx-n.open { background: var(--text); color: #fff; }
+.sendx-search { align-items: flex-end; }
+.sendx-search .grow { flex: 1 1 auto; max-width: 440px; margin-bottom: 0; }
+.sendx-order { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 24px; margin-top: 12px; }
+.sendx-order p { margin: 0 0 8px; }
+.sendx-order .label { margin: 8px 0 4px; }
+.sendx-label { display: grid; grid-template-columns: 320px minmax(0, 1fr); gap: 24px; align-items: start; }
+.sendx-label .label { margin: 0; }
+.sendx-label p { margin: 0 0 6px; }
+.sendx-label-preview { border: 2px solid var(--text); padding: 14px; font-size: 13px; line-height: 1.6; background: var(--card); }
+.sendx-barcode { height: 56px; margin: 8px 0; background: repeating-linear-gradient(90deg, var(--text) 0 2px, transparent 2px 4px, var(--text) 4px 5px, transparent 5px 8px); }
+.sendx-mail { max-width: none; display: flex; flex-direction: column; gap: 6px; }
+.sendx-mail .kv { justify-content: flex-start; } .sendx-mail .kv .label { margin: 0; width: 70px; flex: none; }
+.sendx-text { white-space: pre-line; margin: 8px 0; }
+.sendx-mail textarea { width: 100%; font: inherit; }
+.sendx-recent { list-style: none; margin: 0; padding: 0; }
+.sendx-recent li { padding: 8px 0; border-bottom: 1px solid var(--line); } .sendx-recent li:last-child { border-bottom: 0; }
+.sendx-recent button.link { text-align: left; padding: 0; }
+.sendx-side .kv { align-items: center; padding: 6px 0; border-bottom: 1px solid var(--line); }
+@media (max-width: 1000px) { .sendx { grid-template-columns: 1fr; } .sendx-order, .sendx-label { grid-template-columns: 1fr; } }

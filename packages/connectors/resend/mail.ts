@@ -62,13 +62,20 @@ export class ResendClient {
       text: mail.text,
       attachments: mail.attachments.map((a) => ({ filename: a.filename, content: a.content.toString("base64") })),
     };
-    const res = (await requestJson(`${this.base}/emails`, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${this.key}`, "Idempotency-Key": idempotencyKey, Accept: "application/json" },
-      body: JSON.stringify(body),
-      timeoutMs: this.timeoutMs,
-      fetchImpl: this.fetchImpl,
-    })) as { id?: unknown } | null;
+    let res: { id?: unknown } | null;
+    try {
+      res = (await requestJson(`${this.base}/emails`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${this.key}`, "Idempotency-Key": idempotencyKey, Accept: "application/json" },
+        body: JSON.stringify(body),
+        timeoutMs: this.timeoutMs,
+        fetchImpl: this.fetchImpl,
+      })) as { id?: unknown } | null;
+    } catch (error) {
+      // 409 on an idempotency key: the same key is in use or was used (the first mail may be out).
+      if (error instanceof HttpError && error.status === 409) throw new HttpError(error.message, 409, false, true);
+      throw error;
+    }
     const id = typeof res?.id === "string" ? res.id : "";
     if (!id) throw new HttpError("Resend hat keine Nachrichten-ID zurückgegeben.", 0, false, true);
     return { id };

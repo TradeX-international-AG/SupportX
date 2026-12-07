@@ -62,7 +62,7 @@ async function setup(opts: { configure?: boolean } = {}): Promise<{ s: SeededWor
   await upsertPlentyConnection(h.ctx, s.owner, { baseUrl: plenty.baseUrl, ...creds });
   if (opts.configure !== false) {
     await saveSendxSettings(h.ctx, s.owner, {
-      resendApiKey: RESEND_KEY, resendApiUrl: resend.url, fromAddress: "versand@haendler.example.invalid", fromName: "Lager Team",
+      resendApiKey: RESEND_KEY, resendApiUrl: resend.url, fromAddress: "versand@haendler.example.invalid", fromName: "Lager Team", partnerName: "Logistik",
       recipients: "versand@logistik.example.invalid, lager@logistik.example.invalid",
       subjectTemplate: "Versandauftrag Dachbox – DHL-Label {sendungsnummer} (Amazon {bestellnummer})",
       shippingProfileId: "14", shippingProfileName: "DHL Paket versichert", providerCode: "DHLShipping", packageTypeId: "3", statusAfter: "5.3",
@@ -105,8 +105,13 @@ describe("SendX: plenty label and mail to the logistics partner (test doubles)",
     assert.deepEqual(pdf.data, FAKE_LABEL_PDF);
     assert.equal((await getSendxSettings(ctx, s.viewer)).rightsState, "ok");
 
-    // A second label for the same order only knowingly.
+    // A second label for the same order only knowingly, and not while plenty has it registered.
     await assert.rejects(createSendxLabel(ctx, s.agent, { externalOrderId: AMAZON, erpOrderId: "2541876", weightKg: 17 }), code("LABEL_EXISTS"));
+    const again = await createSendxLabel(ctx, s.agent, { externalOrderId: AMAZON, erpOrderId: "2541876", weightKg: 17, again: true });
+    assert.equal(again.state, "failed");
+    assert.match(again.error ?? "", /schon angemeldet/);
+    assert.equal(again.packageNumber, null);
+    assert.equal(plenty!.shipping.registerCalls, 1);
 
     const preview = await previewSendxMail(ctx, s.agent, label.id);
     assert.deepEqual(preview.blockers, []);
@@ -131,7 +136,7 @@ describe("SendX: plenty label and mail to the logistics partner (test doubles)",
     assert.equal(resend!.sent.length, 1, "at most once");
 
     const overview = await sendxOverview(ctx, s.viewer);
-    assert.equal(overview.recent[0]!.mailState, "sent");
+    assert.equal(overview.recent.find((r) => r.id === label.id)!.mailState, "sent");
     assert.deepEqual(overview.missing, { label: [], mail: [] });
     const actions = await many<{ action: string }>(ctx.db, "SELECT action FROM audit_events WHERE workspace_id = $1 AND action LIKE 'sendx.%' ORDER BY created_at", [s.workspaceId]);
     assert.ok(actions.some((a) => a.action === "sendx.label_created") && actions.some((a) => a.action === "sendx.mail_sent"));
@@ -234,20 +239,50 @@ describe("SendX: plenty label and mail to the logistics partner (test doubles)",
     assert.equal(plenty!.shipping.registerCalls, 1, "reconciled by reading, not by registering again");
   });
 
-  it("a refused registration ends the run and the rerun reuses profile and open package", async () => {
+  it("not registered after register_shipment stays unclear until plenty was checked; the rerun reuses profile and open package", async () => {
     const { s } = await setup();
     const ctx = h!.ctx;
     plenty!.shipping.registerRefuses = true;
     const first = await createSendxLabel(ctx, s.agent, { externalOrderId: AMAZON, erpOrderId: "2541876", weightKg: 17 });
-    assert.equal(first.state, "failed");
+    assert.equal(first.state, "uncertain");
     assert.match(first.error ?? "", /Adresse unvollständig/);
     assert.equal(plenty!.shipping.packages.get("2541876")?.length, 1);
+    await assert.rejects(createSendxLabel(ctx, s.agent, { externalOrderId: AMAZON, erpOrderId: "2541876", weightKg: 17 }), code("UNCERTAIN"));
+    // Right after the write, "not registered" does not release it (plenty may still be working).
+    const early = await reconcileSendxShipment(ctx, s.agent, first.id);
+    assert.equal(early.state, "uncertain");
+    assert.match(early.error ?? "", /noch\) nicht angemeldet/);
+    // A person looked in plenty.
+    const released = await reconcileSendxShipment(ctx, s.agent, first.id, { notRegistered: true });
+    assert.equal(released.state, "dismissed");
 
     plenty!.shipping.registerRefuses = false;
     const second = await createSendxLabel(ctx, s.agent, { externalOrderId: AMAZON, erpOrderId: "2541876", weightKg: 17 });
     assert.equal(second.state, "done");
     assert.equal(plenty!.shipping.packages.get("2541876")?.length, 1, "no second package");
     assert.equal(plenty!.shipping.writes.filter((w) => w.startsWith("PUT") && w.includes('"typeId":2')).length, 1, "profile already set");
+  });
+
+  it("a run stuck in the middle (process gone) becomes unclear instead of blocking the order", async () => {
+    const { s } = await setup();
+    const ctx = h!.ctx;
+    await ctx.db.query(
+      `INSERT INTO sendx_shipments (workspace_id, external_order_id, erp_order_id, state, created_by, updated_at) VALUES ($1, $2, '2541876', 'package_created', $3, now() - interval '1 hour')`,
+      [s.workspaceId, AMAZON, s.ownerUserId],
+    );
+    await assert.rejects(createSendxLabel(ctx, s.agent, { externalOrderId: AMAZON, erpOrderId: "2541876", weightKg: 17 }), code("UNCERTAIN"));
+    const stuck = (await listSendxShipments(ctx, s.agent))[0]!;
+    assert.equal(stuck.state, "uncertain");
+    const checked = await reconcileSendxShipment(ctx, s.agent, stuck.id, { notRegistered: true });
+    assert.equal(checked.state, "dismissed");
+    assert.equal((await createSendxLabel(ctx, s.agent, { externalOrderId: AMAZON, erpOrderId: "2541876", weightKg: 17 })).state, "done");
+  });
+
+  it("refuses a return order that carries the same marketplace number", async () => {
+    const { s } = await setup();
+    plenty!.orders.set("2541878", { id: 2541878, typeId: 3, statusId: 9, properties: [{ typeId: 7, value: AMAZON }], orderItems: [] });
+    await assert.rejects(createSendxLabel(h!.ctx, s.agent, { externalOrderId: AMAZON, erpOrderId: "2541878", weightKg: 17 }), code("NOT_SALES_ORDER"));
+    assert.equal(plenty!.shipping.writes.length, 0);
   });
 
   it("names a missing right (403) and keeps a registered order without label open", async () => {
@@ -299,5 +334,83 @@ describe("SendX: plenty label and mail to the logistics partner (test doubles)",
     assert.equal(resend!.posts, 2);
     const row = await one<{ mail_message_id: string }>(ctx.db, "SELECT mail_message_id FROM sendx_shipments WHERE id = $1", [label.id]);
     assert.equal(row?.mail_message_id, resend!.sent[0]!.id);
+    await assert.rejects(reconcileSendxMail(ctx, s.agent, label.id, { action: "check" }), code("NOT_UNCERTAIN"));
+  });
+
+  it("a 409 or a non-JSON 2xx from Resend counts as unclear, never as failed", async () => {
+    const { s } = await setup();
+    const ctx = h!.ctx;
+    const label = await createSendxLabel(ctx, s.agent, { externalOrderId: AMAZON, erpOrderId: "2541876", weightKg: 17 });
+    resend!.answerNext = { status: 409, body: JSON.stringify({ statusCode: 409, name: "concurrent_idempotent_requests", message: "Same idempotency key is being processed." }) };
+    assert.equal((await sendSendxMail(ctx, s.agent, label.id, { confirm: true })).state, "uncertain");
+    await assert.rejects(sendSendxMail(ctx, s.agent, label.id, { confirm: true }), code("MAIL_UNCLEAR"));
+    assert.equal((await reconcileSendxMail(ctx, s.agent, label.id, { action: "check" })).state, "sent");
+    assert.equal(resend!.sent.length, 1);
+
+    // Second order: a 200 with an HTML body (proxy page) is unclear too.
+    addOrder(plenty!, "2541877", "303-1234567-7654321");
+    const other = await createSendxLabel(ctx, s.agent, { externalOrderId: "303-1234567-7654321", erpOrderId: "2541877", weightKg: 17 });
+    resend!.answerNext = { status: 200, body: "<html>OK</html>", contentType: "text/html" };
+    assert.equal((await sendSendxMail(ctx, s.agent, other.id, { confirm: true })).state, "uncertain");
+    assert.equal((await reconcileSendxMail(ctx, s.agent, other.id, { action: "check" })).state, "sent");
+    assert.equal(resend!.sent.length, 2, "one mail per label");
+  });
+
+  it("a running mail check cannot be checked twice or overruled by hand", async () => {
+    const { s } = await setup();
+    const ctx = h!.ctx;
+    const label = await createSendxLabel(ctx, s.agent, { externalOrderId: AMAZON, erpOrderId: "2541876", weightKg: 17 });
+    resend!.failAfterSend = true;
+    assert.equal((await sendSendxMail(ctx, s.agent, label.id, { confirm: true })).state, "uncertain");
+    // An old mail start, but a check just took it: still "in progress", not stale.
+    await ctx.db.query("UPDATE sendx_shipments SET mail_started_at = now() - interval '1 hour', mail_state = 'sending', mail_claimed_at = now() WHERE id = $1", [label.id]);
+    await assert.rejects(reconcileSendxMail(ctx, s.agent, label.id, { action: "check" }), code("NOT_UNCERTAIN"));
+    await assert.rejects(reconcileSendxMail(ctx, s.agent, label.id, { action: "was_not_sent" }), code("NOT_UNCERTAIN"));
+    // Two clicks at once on an unclear mail: one check, one refusal.
+    await ctx.db.query("UPDATE sendx_shipments SET mail_state = 'uncertain' WHERE id = $1", [label.id]);
+    const both = await Promise.allSettled([
+      reconcileSendxMail(ctx, s.agent, label.id, { action: "check" }),
+      reconcileSendxMail(ctx, s.agent, label.id, { action: "check" }),
+    ]);
+    assert.equal(both.filter((r) => r.status === "fulfilled").length, 1);
+    assert.equal(resend!.sent.length, 1);
+    // Already sent: a late "was not sent" is refused, so no second mail can follow.
+    await assert.rejects(reconcileSendxMail(ctx, s.agent, label.id, { action: "was_not_sent" }), code("NOT_UNCERTAIN"));
+    await assert.rejects(sendSendxMail(ctx, s.agent, label.id, { confirm: true }), code("MAIL_SENT"));
+  });
+
+  it("not registered is released after the wait; a registered row that plenty no longer knows goes back to unclear", async () => {
+    const { s } = await setup();
+    const ctx = h!.ctx;
+    plenty!.shipping.registerRefuses = true;
+    const first = await createSendxLabel(ctx, s.agent, { externalOrderId: AMAZON, erpOrderId: "2541876", weightKg: 17 });
+    assert.equal(first.state, "uncertain");
+    await ctx.db.query("UPDATE sendx_shipments SET updated_at = now() - interval '1 hour' WHERE id = $1", [first.id]);
+    assert.equal((await reconcileSendxShipment(ctx, s.agent, first.id)).state, "failed");
+    await assert.rejects(reconcileSendxShipment(ctx, s.agent, first.id), code("NOTHING_TO_CHECK"));
+
+    plenty!.shipping.registerRefuses = false;
+    plenty!.shipping.noLabel = true;
+    const second = await createSendxLabel(ctx, s.agent, { externalOrderId: AMAZON, erpOrderId: "2541876", weightKg: 17 });
+    assert.equal(second.state, "registered");
+    plenty!.shipping.info.delete("2541876");
+    const flipped = await reconcileSendxShipment(ctx, s.agent, second.id);
+    assert.equal(flipped.state, "uncertain");
+    assert.match(flipped.error ?? "", /jetzt als nicht angemeldet/);
+  });
+
+  it("a mail check obeys the mail switch", async () => {
+    const { s } = await setup();
+    const ctx = h!.ctx;
+    const label = await createSendxLabel(ctx, s.agent, { externalOrderId: AMAZON, erpOrderId: "2541876", weightKg: 17 });
+    resend!.failAfterSend = true;
+    assert.equal((await sendSendxMail(ctx, s.agent, label.id, { confirm: true })).state, "uncertain");
+    await saveSendxSettings(ctx, s.owner, { mailEnabled: false });
+    await assert.rejects(reconcileSendxMail(ctx, s.agent, label.id, { action: "check" }), code("NOT_READY"));
+    assert.equal(resend!.posts, 1);
+    await saveSendxSettings(ctx, s.owner, { mailEnabled: true, subjectTemplate: "Anderer Betreff {sendungsnummer}" });
+    // The stored request goes again unchanged (same key, same body), so Resend answers the first result.
+    assert.equal((await reconcileSendxMail(ctx, s.agent, label.id, { action: "check" })).state, "sent");
+    assert.equal(resend!.sent.length, 1);
   });
 });

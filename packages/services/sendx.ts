@@ -41,6 +41,10 @@ const UUID = /^[0-9a-f-]{36}$/i;
 const ACTIVE = ["reserved", "profile_set", "package_created", "registered", "uncertain"];
 /** A "sending" mail older than this lost its answer (crash): treated as unclear. */
 const MAIL_STALE_MS = 5 * 60_000;
+/** A label run without progress for this long lost its process: treated as unclear. */
+const RUN_STALE_MS = 10 * 60_000;
+/** After an unclear register_shipment, "not registered" only releases the order after this wait (plenty may still be working). */
+const REGISTER_SETTLE_MS = 10 * 60_000;
 /** Resend keeps idempotency keys for 24 hours; a reconcile by resending stays well inside. */
 const MAIL_RECONCILE_MS = 23 * 3_600_000;
 
@@ -63,6 +67,7 @@ interface SettingsRow {
   resend_error: string | null;
   from_address: string | null;
   from_name: string | null;
+  partner_name: string | null;
   recipients: string[];
   subject_template: string;
   body_template: string;
@@ -90,6 +95,7 @@ export interface SendxSettings {
   resendError: string | null;
   fromAddress: string | null;
   fromName: string | null;
+  partnerName: string | null;
   recipients: string[];
   subjectTemplate: string;
   bodyTemplate: string;
@@ -113,6 +119,7 @@ function settingsView(row: SettingsRow | null): SendxSettings {
     resendError: row?.resend_error ?? null,
     fromAddress: row?.from_address ?? null,
     fromName: row?.from_name ?? null,
+    partnerName: row?.partner_name ?? null,
     recipients: row?.recipients ?? [],
     subjectTemplate: row?.subject_template ?? SENDX_DEFAULT_SUBJECT,
     bodyTemplate: row?.body_template ?? SENDX_DEFAULT_BODY,
@@ -140,6 +147,7 @@ export interface SendxSettingsInput {
   resendApiUrl?: string;
   fromAddress?: string;
   fromName?: string;
+  partnerName?: string;
   recipients?: string;
   subjectTemplate?: string;
   bodyTemplate?: string;
@@ -169,6 +177,7 @@ export async function saveSendxSettings(ctx: AppContext, actor: Actor, input: Se
   if (fromAddress && parseRecipients(fromAddress).valid.length !== 1) throw new ServiceError(400, "INVALID", "Die Absenderadresse ist keine gültige E-Mail-Adresse.");
   const fromName = has("fromName") ? clean(input.fromName, 100) : cur.fromName;
   if (fromName && /[<>"\r\n]/.test(fromName)) throw new ServiceError(400, "INVALID", "Der Absendername darf keine Zeichen < > \" enthalten.");
+  const partnerName = has("partnerName") ? clean(input.partnerName, 60) : cur.partnerName;
 
   let recipients = cur.recipients;
   if (has("recipients")) {
@@ -210,14 +219,14 @@ export async function saveSendxSettings(ctx: AppContext, actor: Actor, input: Se
   await withTx(ctx.db, async (tx) => {
     const secretId = newKey ? await ctx.secrets.store(tx, actor.workspaceId, "resend", newKey) : before?.resend_secret_id ?? null;
     await tx.query(
-      `INSERT INTO sendx_settings (workspace_id, resend_secret_id, resend_api_url, resend_status, from_address, from_name, recipients, subject_template, body_template,
+      `INSERT INTO sendx_settings (workspace_id, resend_secret_id, resend_api_url, resend_status, from_address, from_name, partner_name, recipients, subject_template, body_template,
          shipping_profile_id, shipping_profile_name, provider_code, package_type_id, package_type_name, status_after, labels_enabled, mail_enabled)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
+       VALUES ($1, $2, $3, $4, $5, $6, $19, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
        ON CONFLICT (workspace_id) DO UPDATE SET resend_secret_id = EXCLUDED.resend_secret_id, resend_api_url = EXCLUDED.resend_api_url,
          resend_status = CASE WHEN $18 THEN 'configured' ELSE sendx_settings.resend_status END,
          resend_error = CASE WHEN $18 THEN NULL ELSE sendx_settings.resend_error END,
          resend_checked_at = CASE WHEN $18 THEN NULL ELSE sendx_settings.resend_checked_at END,
-         from_address = EXCLUDED.from_address, from_name = EXCLUDED.from_name, recipients = EXCLUDED.recipients,
+         from_address = EXCLUDED.from_address, from_name = EXCLUDED.from_name, partner_name = EXCLUDED.partner_name, recipients = EXCLUDED.recipients,
          subject_template = EXCLUDED.subject_template, body_template = EXCLUDED.body_template, shipping_profile_id = EXCLUDED.shipping_profile_id,
          shipping_profile_name = EXCLUDED.shipping_profile_name, provider_code = EXCLUDED.provider_code, package_type_id = EXCLUDED.package_type_id,
          package_type_name = EXCLUDED.package_type_name, status_after = EXCLUDED.status_after, labels_enabled = EXCLUDED.labels_enabled,
@@ -226,7 +235,7 @@ export async function saveSendxSettings(ctx: AppContext, actor: Actor, input: Se
         actor.workspaceId, secretId, apiUrl, secretId ? "configured" : "none", fromAddress, fromName, recipients, subject, body,
         shippingProfileId, has("shippingProfileName") ? clean(input.shippingProfileName, 200) : cur.shippingProfileName,
         providerCode, packageTypeId, has("packageTypeName") ? clean(input.packageTypeName, 200) : cur.packageTypeName, statusAfter,
-        has("labelsEnabled") ? !!input.labelsEnabled : cur.labelsEnabled, has("mailEnabled") ? !!input.mailEnabled : cur.mailEnabled, !!newKey,
+        has("labelsEnabled") ? !!input.labelsEnabled : cur.labelsEnabled, has("mailEnabled") ? !!input.mailEnabled : cur.mailEnabled, !!newKey, partnerName,
       ],
     );
     if (newKey && before?.resend_secret_id) await tx.query("DELETE FROM secrets WHERE workspace_id = $1 AND id = $2", [actor.workspaceId, before.resend_secret_id]);
@@ -341,6 +350,7 @@ interface ShipmentRow {
   mail_message_id: string | null;
   mail_error: string | null;
   mail_started_at: Date | null;
+  mail_claimed_at: Date | null;
   mail_sent_at: Date | null;
   created_by: string;
   created_at: Date;
@@ -378,12 +388,21 @@ export interface ShipmentInfo {
   createdAt: Date;
 }
 
-const SHIPMENT_COLUMNS = "s.id, s.external_order_id, s.erp_order_id, s.state, s.step, s.package_number, s.label_pdf IS NOT NULL AS has_label, octet_length(s.label_pdf) AS label_size, s.weight_g, s.status_set, s.status_error, s.error_detail, s.facts, s.mail_state, s.mail_error, s.mail_sent_at, s.mail_recipients, s.mail_started_at, s.created_at, u.display_name AS created_by";
+const SHIPMENT_COLUMNS = "s.id, s.external_order_id, s.erp_order_id, s.state, s.step, s.package_number, s.label_pdf IS NOT NULL AS has_label, octet_length(s.label_pdf) AS label_size, s.weight_g, s.status_set, s.status_error, s.error_detail, s.facts, s.mail_state, s.mail_error, s.mail_sent_at, s.mail_recipients, s.mail_started_at, s.mail_claimed_at, s.created_at, u.display_name AS created_by";
 
 type InfoRow = Omit<ShipmentRow, "label_pdf" | "created_by"> & { has_label: boolean; label_size: number | null; created_by: string | null };
 
+/** A send or check that took the mail and never wrote a result. */
+function mailStale(r: { mail_state: string; mail_claimed_at: Date | null; mail_started_at: Date | null }, now: Date): boolean {
+  const since = r.mail_claimed_at ?? r.mail_started_at;
+  return r.mail_state === "sending" && !!since && now.getTime() - new Date(since).getTime() > MAIL_STALE_MS;
+}
+
+/** SQL twin of mailStale ($3 = now - MAIL_STALE_MS). */
+const MAIL_OPEN_SQL = "(mail_state = 'uncertain' OR (mail_state = 'sending' AND coalesce(mail_claimed_at, mail_started_at) < $3))";
+
 function info(r: InfoRow, now: Date): ShipmentInfo {
-  const staleMail = r.mail_state === "sending" && r.mail_started_at && now.getTime() - new Date(r.mail_started_at).getTime() > MAIL_STALE_MS;
+  const staleMail = mailStale(r, now);
   return {
     id: r.id, externalOrderId: r.external_order_id, erpOrderId: r.erp_order_id, state: r.state, step: r.step, packageNumber: r.package_number,
     hasLabel: r.has_label, labelSize: r.label_size, weightG: r.weight_g, statusSet: r.status_set, statusError: r.status_error, error: r.error_detail,
@@ -488,6 +507,15 @@ export async function findSendxOrder(ctx: AppContext, actor: Actor, input: { ext
   return { status: "unique", found: { order, registration, ...(registrationError ? { registrationError } : {}), shipments: await listSendxShipments(ctx, actor, { erpOrderId: order.orderId, limit: 20 }) } };
 }
 
+/** Runs stuck in a middle state (process gone) become unclear, so "In plenty prüfen" can release them. */
+async function markStaleRuns(q: Queryable, ctx: AppContext, workspaceId: string, erpOrderId?: string): Promise<void> {
+  await q.query(
+    `UPDATE sendx_shipments SET state = 'uncertain', error_detail = 'Der Lauf wurde nicht zu Ende gebracht. Bitte „In plenty prüfen“.', updated_at = now()
+      WHERE workspace_id = $1 AND state IN ('reserved', 'profile_set', 'package_created') AND updated_at < $2 AND ($3::text IS NULL OR erp_order_id = $3)`,
+    [workspaceId, new Date(ctx.now().getTime() - RUN_STALE_MS), erpOrderId ?? null],
+  );
+}
+
 export interface CreateLabelInput {
   externalOrderId: string;
   erpOrderId: string;
@@ -522,6 +550,7 @@ export async function createSendxLabel(ctx: AppContext, actor: Actor, input: Cre
     throw new ServiceError(502, "ERP_ERROR", erpError(error, "Auftrag lesen"));
   }
   if (!order || order.externalOrderId !== ext) throw new ServiceError(409, "ORDER_CHANGED", "Der Auftrag passt nicht mehr zur Bestellnummer. Bitte neu suchen.");
+  if (order.typeId !== 1) throw new ServiceError(409, "NOT_SALES_ORDER", "Das ist kein Verkaufsauftrag (z. B. eine Retoure oder Gutschrift). Labels nur für Aufträge.");
 
   const facts: ShipmentFacts = {
     ...(order.address?.name1 ? { name: order.address.name1 } : {}),
@@ -531,6 +560,8 @@ export async function createSendxLabel(ctx: AppContext, actor: Actor, input: Cre
     ...(order.lines.length ? { articles: order.lines.map((l) => `${l.quantity} × ${l.title}`).join(", ").slice(0, 500) } : {}),
   };
 
+  // Outside the reservation: it must stick even when the reservation is refused.
+  await markStaleRuns(ctx.db, ctx, actor.workspaceId, input.erpOrderId);
   const id = await withTx(ctx.db, async (tx) => {
     await tx.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`sendx:${actor.workspaceId}:${input.erpOrderId}`]);
     const open = await one<{ state: string }>(tx, "SELECT state FROM sendx_shipments WHERE workspace_id = $1 AND erp_order_id = $2 AND state = ANY($3::text[])", [actor.workspaceId, input.erpOrderId, ACTIVE]);
@@ -560,12 +591,15 @@ interface StepInput {
   statusAfter: number;
 }
 
-async function setState(ctx: AppContext, workspaceId: string, id: string, patch: Record<string, unknown>): Promise<void> {
+/** Writes the patch; with `onlyIn`, only while the row is still in one of those states (returns false otherwise). */
+async function setState(ctx: AppContext, workspaceId: string, id: string, patch: Record<string, unknown>, onlyIn?: string[]): Promise<boolean> {
   const keys = Object.keys(patch);
-  await ctx.db.query(
-    `UPDATE sendx_shipments SET ${keys.map((k, i) => `${k} = $${i + 3}`).join(", ")}, updated_at = now() WHERE workspace_id = $1 AND id = $2`,
-    [workspaceId, id, ...keys.map((k) => patch[k])],
+  const guard = onlyIn ? ` AND state = ANY($${keys.length + 3}::text[])` : "";
+  const res = await ctx.db.query(
+    `UPDATE sendx_shipments SET ${keys.map((k, i) => `${k} = $${i + 3}`).join(", ")}, updated_at = now() WHERE workspace_id = $1 AND id = $2${guard}`,
+    [workspaceId, id, ...keys.map((k) => patch[k]), ...(onlyIn ? [onlyIn] : [])],
   );
+  return (res.rowCount ?? 0) > 0;
 }
 
 class StepError extends Error {
@@ -598,6 +632,11 @@ async function runSteps(ctx: AppContext, actor: Person, api: ErpShippingApi, id:
   try {
     // Already registered (e.g. by hand in plenty, or an earlier run): never again, only fetch the label.
     const reg = await step("read", "Versandinformationen lesen", () => api.shippingInformation(orderId));
+    const meta = (await one<{ again: boolean }>(ctx.db, "SELECT again FROM sendx_shipments WHERE workspace_id = $1 AND id = $2", [ws, id]))!;
+    const earlier = await one<{ package_number: string | null }>(ctx.db, "SELECT package_number FROM sendx_shipments WHERE workspace_id = $1 AND erp_order_id = $2 AND state = 'done' AND id <> $3 ORDER BY created_at DESC LIMIT 1", [ws, orderId, id]);
+    if (reg.registered && meta.again && earlier) {
+      throw new StepError("read", new HttpError(`Der Auftrag ist in plentymarkets schon angemeldet, das Label ${earlier.package_number ?? ""} steht in der Liste. Ein neues Label geht erst, wenn die Anmeldung in plenty zurückgesetzt wurde.`, 0, false), "Weiteres Label");
+    }
     if (!reg.registered) {
       if (input.order?.shippingProfileId !== input.profileId) {
         await step("profile", "Versandprofil setzen", () => api.setShippingProfile(orderId, input.profileId));
@@ -611,7 +650,8 @@ async function runSteps(ctx: AppContext, actor: Person, api: ErpShippingApi, id:
       const res = await step("register", "Versand anmelden", () => api.registerShipment(orderId, input.providerCode));
       const after = await step("register", "Versandinformationen nach der Anmeldung lesen", () => api.shippingInformation(orderId));
       if (!after.registered) {
-        throw new StepError("register", new HttpError(res.messages.join(" · ") || "plentymarkets meldet die Sendung nicht als angemeldet.", 0, false), "Versand anmelden");
+        // plenty may still be working on it: unclear, never a definite "no".
+        throw new StepError("register", new HttpError(`${res.messages.join(" · ") || "plentymarkets meldet die Sendung (noch) nicht als angemeldet"}`, 0, false, true), "Versand anmelden");
       }
       await ctx.db.query("UPDATE sendx_settings SET rights_state = 'ok', rights_detail = NULL WHERE workspace_id = $1", [ws]);
     }
@@ -663,12 +703,14 @@ async function fetchLabelAndFinish(ctx: AppContext, actor: Person, api: ErpShipp
 /**
  * "In plenty prüfen": an unclear run, or a registered one without label, is
  * reconciled from the ERP. Registered there → fetch the label and finish. Not
- * registered → the run is released ("failed"), and a new "Label erstellen" reuses
- * what plenty already has (profile, open package).
+ * registered → released only when the unclear write is older than a few minutes
+ * (plenty may still be registering), or when a person looked in plenty and says so
+ * (`notRegistered`). A new "Label erstellen" then reuses what plenty already has.
  */
-export async function reconcileSendxShipment(ctx: AppContext, actor: Actor, id: string): Promise<ShipmentInfo> {
+export async function reconcileSendxShipment(ctx: AppContext, actor: Actor, id: string, input: { notRegistered?: boolean } = {}): Promise<ShipmentInfo> {
   humanOnly(actor);
   if (!UUID.test(id)) throw new ServiceError(404, "NOT_FOUND", "Sendung nicht gefunden.");
+  await markStaleRuns(ctx.db, ctx, actor.workspaceId);
   const row = await one<ShipmentRow>(ctx.db, "SELECT * FROM sendx_shipments WHERE workspace_id = $1 AND id = $2", [actor.workspaceId, id]);
   if (!row) throw new ServiceError(404, "NOT_FOUND", "Sendung nicht gefunden.");
   if (!["uncertain", "registered"].includes(row.state)) throw new ServiceError(409, "NOTHING_TO_CHECK", "Diese Sendung ist nicht offen.");
@@ -681,7 +723,7 @@ export async function reconcileSendxShipment(ctx: AppContext, actor: Actor, id: 
     throw new ServiceError(502, "ERP_ERROR", erpError(error, "Versandinformationen lesen"));
   }
   if (registered) {
-    await setState(ctx, actor.workspaceId, id, { state: "registered", step: "register" });
+    if (!(await setState(ctx, actor.workspaceId, id, { state: "registered", step: "register" }, [row.state]))) throw new ServiceError(409, "CHANGED", "Die Sendung wurde gerade schon geprüft. Bitte neu laden.");
     try {
       await fetchLabelAndFinish(ctx, actor, api, id, row.erp_order_id, parseStatusId(settings.statusAfter) ?? 5.3);
     } catch (error) {
@@ -689,9 +731,19 @@ export async function reconcileSendxShipment(ctx: AppContext, actor: Actor, id: 
       await setState(ctx, actor.workspaceId, id, { state: "registered", step: "label", error_detail: erpError(e instanceof StepError ? e.failure : e, e.what ?? "Label lesen") });
     }
     await audit(ctx.db, actor, "sendx.reconciled", "sendx_shipment", id, { registered: true });
+  } else if (row.state === "registered") {
+    // We saw it registered before; plenty now says otherwise (reset by hand?): a person decides in plenty.
+    await setState(ctx, actor.workspaceId, id, { state: "uncertain", error_detail: "plentymarkets meldet den Auftrag jetzt als nicht angemeldet. Bitte in plenty nachsehen." }, ["registered"]);
   } else {
-    await setState(ctx, actor.workspaceId, id, { state: "failed", error_detail: `In plentymarkets nicht angemeldet (geprüft ${ctx.now().toLocaleString("de-DE")}). „Label erstellen“ kann neu gestartet werden.` });
-    await audit(ctx.db, actor, "sendx.reconciled", "sendx_shipment", id, { registered: false });
+    const waited = ctx.now().getTime() - new Date(row.updated_at).getTime() >= REGISTER_SETTLE_MS;
+    if (!waited && !input.notRegistered) {
+      await setState(ctx, actor.workspaceId, id, { error_detail: `Laut plentymarkets (noch) nicht angemeldet, geprüft ${ctx.now().toLocaleTimeString("de-DE", { hour: "2-digit", minute: "2-digit" })}. plenty kann noch daran arbeiten: in ein paar Minuten noch einmal prüfen, oder in plenty nachsehen und „Nicht angemeldet“ bestätigen.` }, ["uncertain"]);
+      // updated_at moved: keep the original time of the unclear write.
+      await ctx.db.query("UPDATE sendx_shipments SET updated_at = $3 WHERE workspace_id = $1 AND id = $2 AND state = 'uncertain'", [actor.workspaceId, id, row.updated_at]);
+    } else {
+      await setState(ctx, actor.workspaceId, id, { state: input.notRegistered ? "dismissed" : "failed", error_detail: `In plentymarkets nicht angemeldet (${input.notRegistered ? "von einer Person in plenty geprüft" : "nach Wartezeit geprüft"}). „Label erstellen“ kann neu gestartet werden.` }, ["uncertain"]);
+    }
+    await audit(ctx.db, actor, "sendx.reconciled", "sendx_shipment", id, { registered: false, released: waited || !!input.notRegistered, byPerson: !!input.notRegistered });
   }
   return shipmentInfo(ctx, ctx.db, actor.workspaceId, id);
 }
@@ -783,6 +835,8 @@ export async function sendSendxMail(ctx: AppContext, actor: Actor, id: string, i
   const blockers = mailBlockers(settings);
   if (blockers.length) throw new ServiceError(409, "NOT_READY", blockers.join(" "));
   if (row.state !== "done" || !row.label_pdf || !row.package_number) throw new ServiceError(409, "NO_LABEL", "Erst muss das Label erstellt sein.");
+  const twin = await one(ctx.db, "SELECT 1 FROM sendx_shipments WHERE workspace_id = $1 AND package_number = $2 AND id <> $3 AND mail_state IN ('sending', 'sent', 'uncertain')", [actor.workspaceId, row.package_number, id]);
+  if (twin) throw new ServiceError(409, "MAIL_SENT", `Das Label ${row.package_number} wurde schon an die Empfänger geschickt (oder der Versand ist unklar).`);
   const text = (input.text ?? "").trim() ? input.text!.replace(/\r\n/g, "\n").trim().slice(0, 8000) : fillTemplate(settings.bodyTemplate, mailValues(row, settings));
   const subject = fillTemplate(settings.subjectTemplate, mailValues(row, settings), { singleLine: true }).slice(0, 300);
   const from = fromHeader(settings)!;
@@ -792,7 +846,7 @@ export async function sendSendxMail(ctx: AppContext, actor: Actor, id: string, i
   const reserved = await one<{ mail_attempt: number }>(
     ctx.db,
     `UPDATE sendx_shipments SET mail_state = 'sending', mail_attempt = mail_attempt + 1, mail_from = $3, mail_recipients = $4, mail_subject = $5, mail_text = $6,
-       mail_error = NULL, mail_started_at = now(), updated_at = now()
+       mail_error = NULL, mail_started_at = now(), mail_claimed_at = now(), updated_at = now()
      WHERE workspace_id = $1 AND id = $2 AND mail_state IN ('none', 'failed') RETURNING mail_attempt`,
     [actor.workspaceId, id, from, settings.recipients, subject, text],
   );
@@ -837,22 +891,35 @@ async function deliver(
 export async function reconcileSendxMail(ctx: AppContext, actor: Actor, id: string, input: { action: "check" | "was_sent" | "was_not_sent" }): Promise<SendMailResult> {
   humanOnly(actor);
   const row = await loadShipment(ctx, actor.workspaceId, id);
-  const stale = row.mail_state === "sending" && row.mail_started_at && ctx.now().getTime() - new Date(row.mail_started_at).getTime() > MAIL_STALE_MS;
-  if (row.mail_state !== "uncertain" && !stale) throw new ServiceError(409, "NOT_UNCERTAIN", "Dieser Versand ist nicht unklar.");
+  if (row.mail_state !== "uncertain" && !mailStale(row, ctx.now())) throw new ServiceError(409, "NOT_UNCERTAIN", "Dieser Versand ist nicht unklar.");
   if (input.action === "check") {
     const age = row.mail_started_at ? ctx.now().getTime() - new Date(row.mail_started_at).getTime() : Infinity;
     if (age > MAIL_RECONCILE_MS) throw new ServiceError(409, "TOO_OLD", "Der Versand ist älter als einen Tag. Bitte im Resend-Log nachsehen und dann „wurde gesendet“ oder „wurde nicht gesendet“ wählen.");
     if (!row.label_pdf || !row.package_number || !row.mail_from || !row.mail_recipients || !row.mail_subject || row.mail_text === null) throw new ServiceError(409, "NOT_UNCERTAIN", "Zu diesem Versand fehlen Angaben.");
     const settingsRow = await loadSettings(ctx.db, actor.workspaceId);
     if (!settingsRow) throw new ServiceError(409, "NOT_CONNECTED", "SendX ist nicht eingerichtet.");
+    const blockers = mailBlockers(settingsView(settingsRow));
+    if (blockers.length) throw new ServiceError(409, "NOT_READY", `${blockers.join(" ")} Oder im Resend-Log nachsehen und „gesendet“ / „nicht gesendet“ wählen.`);
     const client = await resendFor(ctx, ctx.db, settingsRow);
+    // Claim it: a double click checks once.
+    const claimed = await one(
+      ctx.db,
+      `UPDATE sendx_shipments SET mail_state = 'sending', mail_claimed_at = $4, updated_at = now() WHERE workspace_id = $1 AND id = $2
+        AND ${MAIL_OPEN_SQL} RETURNING id`,
+      [actor.workspaceId, id, new Date(ctx.now().getTime() - MAIL_STALE_MS), ctx.now()],
+    );
+    if (!claimed) throw new ServiceError(409, "MAIL_UNCLEAR", "Der Versand wird gerade schon geprüft.");
     return deliver(ctx, actor, client, { id, attempt: row.mail_attempt, from: row.mail_from, to: row.mail_recipients, subject: row.mail_subject, text: row.mail_text, packageNumber: row.package_number, pdf: row.label_pdf });
   }
   const state = input.action === "was_sent" ? "sent" : "failed";
-  await ctx.db.query(
-    "UPDATE sendx_shipments SET mail_state = $3, mail_error = $4, mail_sent_at = CASE WHEN $3 = 'sent' THEN coalesce(mail_sent_at, now()) ELSE mail_sent_at END, updated_at = now() WHERE workspace_id = $1 AND id = $2",
-    [actor.workspaceId, id, state, state === "failed" ? "Im Resend-Log geprüft: nicht gesendet." : null],
+  // Only while still open: a check running right now wins, its result is not overwritten.
+  const resolved = await one(
+    ctx.db,
+    `UPDATE sendx_shipments SET mail_state = $4, mail_error = $5, mail_sent_at = CASE WHEN $4 = 'sent' THEN coalesce(mail_sent_at, now()) ELSE mail_sent_at END, updated_at = now()
+     WHERE workspace_id = $1 AND id = $2 AND ${MAIL_OPEN_SQL} RETURNING id`,
+    [actor.workspaceId, id, new Date(ctx.now().getTime() - MAIL_STALE_MS), state, state === "failed" ? "Im Resend-Log geprüft: nicht gesendet." : null],
   );
+  if (!resolved) throw new ServiceError(409, "MAIL_UNCLEAR", "Der Versand wird gerade geprüft oder ist schon geklärt. Bitte neu laden.");
   await audit(ctx.db, actor, "sendx.mail_resolved", "sendx_shipment", id, { action: input.action });
   return { state };
 }

@@ -484,7 +484,7 @@ export async function startFakePlenty(opts: { username: string; password: string
     registerThenFail: false, registerRefuses: false, noLabel: false, forbid: new Set(),
   };
   let nextPackageId = 500;
-  let nextNumber = 340434161094042000;
+  let nextNumber = 340434161094042000n;
   const server = createServer(async (req, res) => {
     const body = (await readBody(req)).toString("utf8");
     const url = new URL(req.url ?? "/", "http://x");

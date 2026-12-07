@@ -13,6 +13,8 @@ CREATE TABLE sendx_settings (
   resend_error text,
   from_address text,
   from_name text,
+  -- Shown on the button and step title, e.g. "Sperrgut".
+  partner_name text,
   recipients text[] NOT NULL DEFAULT '{}',
   subject_template text NOT NULL,
   body_template text NOT NULL,
@@ -66,6 +68,8 @@ CREATE TABLE sendx_shipments (
   mail_message_id text,
   mail_error text,
   mail_started_at timestamptz,
+  -- Last time a send or a check took the mail (stale test); mail_started_at keeps the idempotency window.
+  mail_claimed_at timestamptz,
   mail_sent_at timestamptz,
   created_by uuid NOT NULL REFERENCES users(id),
   created_at timestamptz NOT NULL DEFAULT now(),

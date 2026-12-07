@@ -25,6 +25,8 @@ export interface FakeResend {
   failAfterSend: boolean;
   /** The key only has sending access: GET /domains answers 401 restricted_api_key. */
   restricted: boolean;
+  /** The next POST /emails is accepted (counted as sent) but answered with this raw response. */
+  answerNext: { status: number; body: string; contentType?: string } | null;
   close(): Promise<void>;
 }
 
@@ -37,7 +39,7 @@ async function readBody(req: IncomingMessage): Promise<string> {
 export async function startFakeResend(opts: { apiKey: string }): Promise<FakeResend> {
   const sent: FakeResendMail[] = [];
   const byKey = new Map<string, { id: string; body: string }>();
-  const state = { posts: 0, failAfterSend: false, restricted: false };
+  const state: { posts: number; failAfterSend: boolean; restricted: boolean; answerNext: FakeResend["answerNext"] } = { posts: 0, failAfterSend: false, restricted: false, answerNext: null };
   let n = 1;
   const server = createServer(async (req, res) => {
     const body = await readBody(req);
@@ -64,6 +66,12 @@ export async function startFakeResend(opts: { apiKey: string }): Promise<FakeRes
       const id = `fake-mail-${n++}`;
       sent.push({ id, from: b.from, to: b.to, subject: b.subject, text: b.text, attachments: b.attachments ?? [], idempotencyKey: key });
       if (key) byKey.set(key, { id, body });
+      if (state.answerNext) {
+        const a = state.answerNext;
+        state.answerNext = null;
+        res.writeHead(a.status, { "content-type": a.contentType ?? "application/json" });
+        return res.end(a.body);
+      }
       if (state.failAfterSend) {
         state.failAfterSend = false;
         return send(502, { statusCode: 502, name: "internal_server_error", message: "Bad gateway" });
@@ -82,6 +90,8 @@ export async function startFakeResend(opts: { apiKey: string }): Promise<FakeRes
     set failAfterSend(v: boolean) { state.failAfterSend = v; },
     get restricted() { return state.restricted; },
     set restricted(v: boolean) { state.restricted = v; },
+    get answerNext() { return state.answerNext; },
+    set answerNext(v) { state.answerNext = v; },
     close: () => new Promise<void>((resolve) => server.close(() => resolve())),
   };
 }

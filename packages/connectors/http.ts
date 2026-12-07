@@ -124,7 +124,8 @@ export async function requestJson(url: URL | string, options: RequestOptions): P
   try {
     return JSON.parse(text);
   } catch {
-    throw new HttpError("Antwort ist kein gültiges JSON.", response.status, false);
+    // A write answered 2xx: it was executed even though the answer is unreadable.
+    throw new HttpError("Antwort ist kein gültiges JSON.", response.status, false, options.method !== "GET");
   }
 }
 

@@ -3,6 +3,7 @@ import { api, ApiError, ROLE_LABEL } from "./api.ts";
 import { Inbox } from "./Inbox.tsx";
 import { Refunds } from "./Refunds.tsx";
 import { Report } from "./Report.tsx";
+import { SendX } from "./SendX.tsx";
 import { Settings } from "./Settings.tsx";
 import { parseSettingsTab, settingsHash } from "./settings-tabs.ts";
 
@@ -61,8 +62,8 @@ export function App() {
   const [loading, setLoading] = useState(true);
   const [workspaceId, setWorkspaceId] = useState<string | null>(null);
   // A settings tab in the URL hash (e.g. after a reload) opens the settings on that tab.
-  const [view, setViewState] = useState<"inbox" | "refunds" | "report" | "settings">(() => (parseSettingsTab(window.location.hash) ? "settings" : "inbox"));
-  const setView = useCallback((next: "inbox" | "refunds" | "report" | "settings") => {
+  const [view, setViewState] = useState<"inbox" | "refunds" | "sendx" | "report" | "settings">(() => (parseSettingsTab(window.location.hash) ? "settings" : "inbox"));
+  const setView = useCallback((next: "inbox" | "refunds" | "sendx" | "report" | "settings") => {
     setViewState(next);
     // The hash only names a settings tab; drop it on other pages so a reload lands there.
     if (next !== "settings" && window.location.hash) window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}`);
@@ -176,6 +177,7 @@ export function App() {
           <button className={view === "refunds" ? "tab active" : "tab"} onClick={() => setView("refunds")} title="Erstattungen, die in weclapp noch zu machen sind">
             Erstattungen{refundsOpen ? <span className="count" aria-label={`${refundsOpen} offen`}>{refundsOpen}</span> : null}
           </button>
+          <button className={view === "sendx" ? "tab active" : "tab"} onClick={() => setView("sendx")} title="DHL-Label aus plentymarkets erstellen und an den Logistiker schicken">SendX</button>
           <button className={view === "report" ? "tab active" : "tab"} onClick={() => setView("report")}>Auswertung</button>
           <button className={view === "settings" ? "tab active" : "tab"} onClick={() => setView("settings")}>Einstellungen</button>
         </nav>
@@ -194,6 +196,8 @@ export function App() {
       ) : view === "refunds" ? (
         <Refunds workspaceId={workspace.id} role={workspace.role} onCounts={setRefundsOpen}
           onOpenCase={(id) => { setOpenCase((o) => ({ id, n: (o?.n ?? 0) + 1 })); setView("inbox"); }} />
+      ) : view === "sendx" ? (
+        <SendX workspaceId={workspace.id} role={workspace.role} />
       ) : view === "report" ? (
         <Report workspaceId={workspace.id} />
       ) : (
