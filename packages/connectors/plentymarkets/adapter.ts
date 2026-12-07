@@ -2,6 +2,7 @@ import { addressNames, countryAlpha2, splitStreet, type ReturnAddress } from "..
 import { createHash } from "node:crypto";
 import { PLENTY_RETURN_STATUS_PREFIX, type ReturnFact } from "../../core/returns.ts";
 import type {
+  ErpShippingApi,
   InvoiceFact,
   OrderLineFact,
   OrderLookupResult,
@@ -11,12 +12,18 @@ import type {
   ParcelFact,
   ReferenceQuery,
   ShipmentFact,
+  ShippingOption,
+  ShippingOrderFacts,
+  ShippingPackageFact,
+  ShippingRegistration,
 } from "../../core/contracts.ts";
 import { assertAllowedEndpoint, HttpError, requestJson } from "../http.ts";
 
 /**
- * Read-only plentymarkets (PlentyONE) REST adapter, the second OrderProvider next
- * to weclapp. Only GET requests besides the login.
+ * plentymarkets (PlentyONE) REST adapter, the second OrderProvider next to weclapp.
+ * Reading orders uses only GET requests besides the login. The only writes are the
+ * SendX shipping calls in `shipping()` (shipping profile, package, register_shipment,
+ * order status), each made once on a person's click by packages/services/sendx.ts.
  *
  * Login and order fields follow the plenty connection of ASEIO, which reads
  * orders from real plenty systems (POST /rest/login → access_token/expires_in,
@@ -38,6 +45,8 @@ export interface PlentyConfig {
   /** Searched for a customer's order reference, in order: externalOrderId, orderId. */
   searchFields: ReadonlyArray<string>;
   timeoutMs?: number;
+  /** Writes (SendX) wait longer: a carrier registration can take a while. */
+  writeTimeoutMs?: number;
   allowTestEndpoints?: boolean;
   fetchImpl?: typeof fetch;
 }
@@ -45,6 +54,8 @@ export interface PlentyConfig {
 type Json = Record<string, unknown>;
 
 export const PLENTY_SEARCH_FIELDS = ["externalOrderId", "orderId"] as const;
+/** Order property type 2: shipping profile (official list in the plenty REST reference). */
+const PROPERTY_SHIPPING_PROFILE = 2;
 /** Order property type 7: external order number (e.g. the Amazon or eBay order number). */
 const PROPERTY_EXTERNAL_ORDER_ID = 7;
 /** Order item type 6: shipping costs. */
@@ -693,6 +704,165 @@ export class PlentyOrderProvider implements OrderProvider {
     return mapPlentyReturnAddress(body as Json);
   }
 
+  /**
+   * A write (PUT/POST). Never repeated after it was sent: only a refused login
+   * (401, nothing executed) logs in again once. Timeouts and 5xx come back as
+   * HttpError with `uncertain` (requestJson), for the caller to reconcile.
+   */
+  async #write(method: "PUT" | "POST", path: string, body: unknown, params: Array<[string, string]> = []): Promise<unknown> {
+    const url = new URL(`${this.#baseUrl}/rest/${path}`);
+    for (const [key, value] of params) url.searchParams.append(key, value);
+    const call = async () =>
+      requestJson(url, {
+        method,
+        headers: { Authorization: `Bearer ${await this.#token()}`, Accept: "application/json" },
+        body: body === undefined ? undefined : JSON.stringify(body),
+        timeoutMs: this.#config.writeTimeoutMs ?? 60_000,
+        fetchImpl: this.#config.fetchImpl,
+      });
+    try {
+      return await call();
+    } catch (error) {
+      if (error instanceof HttpError && error.status === 401 && TOKENS.has(this.#cacheKey)) {
+        TOKENS.delete(this.#cacheKey);
+        return call();
+      }
+      throw error;
+    }
+  }
+
+  async #shippingFacts(order: Json): Promise<ShippingOrderFacts> {
+    const [names, weights] = await Promise.all([this.#names(), this.#variationWeights(order)]);
+    const statusId = num(order.statusId);
+    const lines = arr(order.orderItems)
+      .filter((it) => { const t = num(it.typeId); return t === undefined || (GOODS_ITEM_TYPES.has(t) && t !== 3 && t !== 14); })
+      .map((it) => {
+        const variationId = str(it.itemVariationId);
+        const weightG = variationId ? weights.get(variationId) : undefined;
+        return { title: str(it.orderItemName) ?? "Position", quantity: num(it.quantity) ?? 0, ...(variationId ? { variationId } : {}), ...(weightG !== undefined ? { weightG } : {}) };
+      });
+    const known = lines.length > 0 && lines.every((l) => l.weightG !== undefined);
+    const profile = arr(order.properties).find((p) => num(p.typeId) === PROPERTY_SHIPPING_PROFILE);
+    const referrer = num(order.referrerId) !== undefined ? names.referrers.get(String(num(order.referrerId))) : undefined;
+    const external = externalOrderNumber(order);
+    return {
+      orderId: String(order.id),
+      ...(external ? { externalOrderId: external } : {}),
+      ...(num(order.typeId) !== undefined ? { typeId: num(order.typeId) } : {}),
+      ...(statusId !== undefined ? { statusId, status: statusText(statusId, names.statuses, str(order.statusName)) } : {}),
+      ...(referrer ? { salesChannelName: referrer } : {}),
+      ...(str(profile?.value) ? { shippingProfileId: str(profile?.value) } : {}),
+      address: mapPlentyReturnAddress(order),
+      lines,
+      ...(known ? { weightG: Math.round(lines.reduce((sum, l) => sum + (l.weightG ?? 0) * l.quantity, 0)) } : {}),
+    };
+  }
+
+  /** Gross weight in grams per ordered variation (weightG); best effort, a failure leaves the weight open. */
+  async #variationWeights(order: Json): Promise<Map<string, number>> {
+    const ids = [...new Set(arr(order.orderItems).map((it) => str(it.itemVariationId)).filter((v): v is string => !!v && /^\d{1,20}$/.test(v)))].slice(0, 20);
+    const found = new Map<string, number>();
+    try {
+      await Promise.all(ids.map(async (variationId) => {
+        const rows = entries(await this.#get("items/variations", [["id", variationId], ["itemsPerPage", "5"]]));
+        const row = rows.find((r) => str(r.id) === variationId);
+        const w = num(row?.weightG);
+        if (w !== undefined && w > 0) found.set(variationId, w);
+      }));
+    } catch {
+      // weight stays open; the person enters it
+    }
+    return found;
+  }
+
+  async #shippingOrder(orderId: string): Promise<Json | null> {
+    if (!/^\d{1,12}$/.test(orderId)) return null;
+    try {
+      const body = await this.#get(`orders/${encodeURIComponent(orderId)}`, [["with[]", "addresses"]]);
+      return body && typeof body === "object" && String((body as Json).id) === orderId ? (body as Json) : null;
+    } catch (error) {
+      if (error instanceof HttpError && error.status === 404) return null;
+      throw error;
+    }
+  }
+
+  /**
+   * SendX: outbound shipping for an order. Routes from the official plentymarkets
+   * OpenAPI file (openApiV2WithExamples, read 07.12.2026):
+   *   GET  /rest/orders/shipping/presets                       shipping profiles (ParcelServicePreset: id, backendName)
+   *   GET  /rest/orders/shipping/active_shipping_service_providers   (array of "mixed")
+   *   GET  /rest/orders/shipping/package_types                 (ShippingPackageType: id, name)
+   *   PUT  /rest/orders/{orderId}  { properties: [{ typeId: 2, value }] }   shipping profile (type 2 = SHIPPING_PROFILE)
+   *   POST /rest/orders/{orderId}/shipping/packages  { packageId, weight }   packageId = package type, weight in grams
+   *   GET  /rest/orders/{orderId}/shipping/shipping_information        { shippingStatus, shippingServiceProvider, registrationAt }
+   *   POST /rest/orders/{orderId}/shipping/register_shipment?shippingProviderCode=…   SimpleRestResponse
+   *   GET  /rest/orders/{orderId}/shipping/packages?with=labelBase64   OrderShippingPackage (packageNumber, labelBase64)
+   *   PUT  /rest/orders/{orderId}  { statusId }
+   * Not yet run against a live system; tested only with the local test double.
+   */
+  shipping(): ErpShippingApi {
+    return {
+      findByExternalOrderId: async (externalOrderId) => {
+        const rows = entries(await this.#get("orders", [["externalOrderId", externalOrderId], ["itemsPerPage", "20"]]));
+        const out: ShippingOrderFacts[] = [];
+        for (const row of rows) {
+          // Exact on the record: plenty ignores unknown filters. Returns and credit notes carry the same number.
+          if (externalOrderNumber(row) !== externalOrderId) continue;
+          const type = num(row.typeId);
+          if (type !== undefined && type !== ORDER_TYPE_SALES) continue;
+          const full = await this.#shippingOrder(String(row.id));
+          if (full) out.push(await this.#shippingFacts(full));
+        }
+        return out;
+      },
+      getForShipping: async (orderId) => {
+        const order = await this.#shippingOrder(orderId);
+        return order ? this.#shippingFacts(order) : null;
+      },
+      shippingProfiles: async () =>
+        entries(await this.#get("orders/shipping/presets", [["itemsPerPage", "250"]]))
+          .map((p) => ({ id: str(p.id) ?? "", name: str(p.backendName) ?? str(p.name) ?? str(p.parcelServicePresetName) ?? `Profil ${str(p.id) ?? ""}` }))
+          .filter((p) => p.id),
+      shippingProviders: async () => mapProviders(await this.#get("orders/shipping/active_shipping_service_providers")),
+      packageTypes: async () =>
+        entries(await this.#get("orders/shipping/package_types"))
+          .map((p) => ({ id: str(p.id) ?? "", name: str(p.name) ?? `Pakettyp ${str(p.id) ?? ""}` }))
+          .filter((p) => p.id),
+      shippingInformation: async (orderId) => {
+        try {
+          return mapShippingInformation(await this.#get(`orders/${encodeURIComponent(orderId)}/shipping/shipping_information`));
+        } catch (error) {
+          // No shipping information yet: not registered.
+          if (error instanceof HttpError && error.status === 404) return { registered: false };
+          throw error;
+        }
+      },
+      packages: async (orderId, withLabel) => {
+        const body = await this.#get(`orders/${encodeURIComponent(orderId)}/shipping/packages`, withLabel ? [["with", "labelBase64"]] : []);
+        return entries(body).map(mapShippingPackage);
+      },
+      setShippingProfile: async (orderId, profileId) => {
+        if (!/^\d{1,9}$/.test(profileId)) throw new Error("Ungültige Versandprofil-ID.");
+        await this.#write("PUT", `orders/${encodeURIComponent(orderId)}`, { properties: [{ typeId: PROPERTY_SHIPPING_PROFILE, value: profileId }] });
+      },
+      createPackage: async (orderId, input) => {
+        if (!/^\d{1,9}$/.test(input.packageTypeId)) throw new Error("Ungültige Pakettyp-ID.");
+        const body = await this.#write("POST", `orders/${encodeURIComponent(orderId)}/shipping/packages`, { packageId: Number(input.packageTypeId), weight: Math.round(input.weightG) });
+        const pkg = mapShippingPackage(body && typeof body === "object" ? (body as Json) : {});
+        if (!pkg.id) throw new HttpError("plentymarkets hat das Paket ohne ID zurückgegeben.", 0, false, true);
+        return pkg;
+      },
+      registerShipment: async (orderId, providerCode) => {
+        const body = await this.#write("POST", `orders/${encodeURIComponent(orderId)}/shipping/register_shipment`, undefined, [["shippingProviderCode", providerCode]]);
+        return { messages: restMessages(body) };
+      },
+      setStatus: async (orderId, statusId) => {
+        if (!Number.isFinite(statusId) || statusId <= 0 || statusId >= 100) throw new Error("Ungültiger Auftragsstatus.");
+        await this.#write("PUT", `orders/${encodeURIComponent(orderId)}`, { statusId });
+      },
+    };
+  }
+
   async checkAccess(): Promise<{ ok: boolean; detail: string }> {
     try {
       await this.#get("orders", [["itemsPerPage", "1"]]);
@@ -706,6 +876,60 @@ export class PlentyOrderProvider implements OrderProvider {
       return { ok: false, detail };
     }
   }
+}
+
+/** active_shipping_service_providers answers an array of "mixed": plain codes or objects. */
+export function mapProviders(body: unknown): ShippingOption[] {
+  const list = Array.isArray(body) ? body : body && typeof body === "object" ? Object.values(body as Json) : [];
+  const out: ShippingOption[] = [];
+  for (const v of list) {
+    if (typeof v === "string" && v.trim()) out.push({ id: v.trim(), name: v.trim() });
+    else if (v && typeof v === "object") {
+      const o = v as Json;
+      const id = str(o.shippingServiceProviderCode) ?? str(o.code) ?? str(o.identifier) ?? str(o.name);
+      if (id) out.push({ id, name: str(o.name) ?? str(o.backendName) ?? id });
+    }
+  }
+  return [...new Map(out.map((o) => [o.id, o])).values()];
+}
+
+/** shippingStatus empty, "canceled" or "reset" = not registered; anything else counts as registered (never register twice). */
+export function mapShippingInformation(body: unknown): ShippingRegistration {
+  const b = body && typeof body === "object" ? (body as Json) : {};
+  const status = str(b.shippingStatus)?.trim();
+  const registered = !!status && !/cancel|storn|reset|delet|^open$|^none$/i.test(status);
+  const at = b.registrationAt;
+  return {
+    registered,
+    ...(status ? { status } : {}),
+    ...(str(b.shippingServiceProvider) ? { provider: str(b.shippingServiceProvider) } : {}),
+    ...(at !== undefined && at !== null && at !== "" && at !== 0 ? { registeredAt: typeof at === "number" ? new Date(at * 1000).toISOString() : String(at) } : {}),
+  };
+}
+
+export function mapShippingPackage(p: Json): ShippingPackageFact {
+  const b64 = str(p.labelBase64);
+  const pdf = b64 ? Buffer.from(b64, "base64") : undefined;
+  return {
+    id: str(p.id) ?? "",
+    ...(str(p.packageNumber)?.trim() ? { packageNumber: str(p.packageNumber)!.trim() } : {}),
+    ...(str(p.packageId) ? { packageTypeId: str(p.packageId) } : {}),
+    ...(num(p.weight) !== undefined ? { weightG: num(p.weight) } : {}),
+    ...(pdf && pdf.subarray(0, 5).toString("latin1") === "%PDF-" ? { labelPdf: pdf } : {}),
+  };
+}
+
+/** Messages of a SimpleRestResponse (shape not documented: strings, {message}, or error/success lists). */
+export function restMessages(body: unknown): string[] {
+  const out: string[] = [];
+  const walk = (v: unknown, depth: number) => {
+    if (depth > 3 || out.length >= 10) return;
+    if (typeof v === "string" && v.trim()) out.push(v.trim().slice(0, 300));
+    else if (Array.isArray(v)) v.forEach((x) => walk(x, depth + 1));
+    else if (v && typeof v === "object") for (const [k, x] of Object.entries(v as Json)) if (/message|error|success|info|warning/i.test(k) || Array.isArray(x)) walk(x, depth + 1);
+  };
+  walk(body, 0);
+  return out;
 }
 
 function toLookupError(error: unknown): OrderLookupResult {

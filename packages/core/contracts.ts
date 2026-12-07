@@ -390,6 +390,71 @@ export interface OrderProvider {
   callerCheck?(orderId: string): Promise<CallerCheckData>;
   /** The customer's address for a return label (delivery address first). Read only, not stored with the case. */
   returnAddress?(orderId: string): Promise<ReturnAddress | null>;
+  /** Outbound shipping in the ERP (SendX): shipping profile, package, carrier registration, label. Only plentymarkets. */
+  shipping?(): ErpShippingApi;
+}
+
+// ---------------------------------------------------------------------------
+// Outbound shipping in the ERP (SendX)
+
+/** An order as SendX needs it to make a shipping label. Read only. */
+export interface ShippingOrderFacts {
+  orderId: string;
+  externalOrderId?: string;
+  typeId?: number;
+  statusId?: number;
+  /** "[5.1] Versandbereit" */
+  status?: string;
+  salesChannelName?: string;
+  /** Current shipping profile (order property type 2). */
+  shippingProfileId?: string;
+  address: ReturnAddress | null;
+  lines: Array<{ title: string; quantity: number; variationId?: string; weightG?: number }>;
+  /** Sum of the article weights, only when every line has one. */
+  weightG?: number;
+}
+
+export interface ShippingPackageFact {
+  id: string;
+  packageNumber?: string;
+  packageTypeId?: string;
+  weightG?: number;
+  /** Only when read with the label. */
+  labelPdf?: Buffer;
+}
+
+export interface ShippingRegistration {
+  /** True when the ERP says the order is registered with a carrier (never registered twice). */
+  registered: boolean;
+  status?: string;
+  provider?: string;
+  registeredAt?: string;
+}
+
+export interface ShippingOption {
+  id: string;
+  name: string;
+}
+
+/**
+ * Writes are separate, explicit calls; none of them is retried after sending
+ * (only a refused login, 401, is repeated once). An unclear answer surfaces as
+ * HttpError with `uncertain`.
+ */
+export interface ErpShippingApi {
+  /** Sales orders whose external order number is exactly this one. */
+  findByExternalOrderId(externalOrderId: string): Promise<ShippingOrderFacts[]>;
+  getForShipping(orderId: string): Promise<ShippingOrderFacts | null>;
+  shippingProfiles(): Promise<ShippingOption[]>;
+  /** Active shipping service providers; `id` is the code register_shipment takes. */
+  shippingProviders(): Promise<ShippingOption[]>;
+  packageTypes(): Promise<ShippingOption[]>;
+  shippingInformation(orderId: string): Promise<ShippingRegistration>;
+  packages(orderId: string, withLabel: boolean): Promise<ShippingPackageFact[]>;
+  setShippingProfile(orderId: string, profileId: string): Promise<void>;
+  createPackage(orderId: string, input: { packageTypeId: string; weightG: number }): Promise<ShippingPackageFact>;
+  registerShipment(orderId: string, providerCode: string): Promise<{ messages: string[] }>;
+  setStatus(orderId: string, statusId: number): Promise<void>;
 }
 
 /** Order addresses for checking a caller; kept only for the duration of one tool call. */

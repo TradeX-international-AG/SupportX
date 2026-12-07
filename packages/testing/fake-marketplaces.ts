@@ -440,8 +440,33 @@ export interface FakePlenty {
   refuseRelations: boolean;
   requests: string[];
   logins: number;
+  /** SendX: shipping routes (presets, providers, package types, packages, register_shipment). */
+  shipping: FakePlentyShipping;
   close(): Promise<void>;
 }
+
+export interface FakePlentyShipping {
+  presets: Array<Record<string, unknown>>;
+  providers: unknown[];
+  packageTypes: Array<Record<string, unknown>>;
+  /** Shipping information per order id (absent = 404, not registered). */
+  info: Map<string, Record<string, unknown>>;
+  packages: Map<string, Array<Record<string, unknown>>>;
+  /** Every write: "PUT /rest/orders/1042 {...}". */
+  writes: string[];
+  registerCalls: number;
+  /** register_shipment registers, then answers 502 (an unclear answer). */
+  registerThenFail: boolean;
+  /** register_shipment answers 200 but registers nothing. */
+  registerRefuses: boolean;
+  /** Registered packages get no label. */
+  noLabel: boolean;
+  /** Route groups answering 403: "presets", "providers", "packageTypes", "profile", "package", "register", "status". */
+  forbid: Set<string>;
+}
+
+/** A tiny valid-looking PDF for labels in tests. */
+export const FAKE_LABEL_PDF = Buffer.from("%PDF-1.4\n% SendX test label\n%%EOF\n", "latin1");
 
 /**
  * plentymarkets REST double: POST /rest/login, GET /rest/orders (ignores unknown
@@ -454,6 +479,12 @@ export async function startFakePlenty(opts: { username: string; password: string
   const requests: string[] = [];
   const token = "plenty-token-1";
   const state = { logins: 0, refuseRelations: false };
+  const shipping: FakePlentyShipping = {
+    presets: [], providers: [], packageTypes: [], info: new Map(), packages: new Map(), writes: [], registerCalls: 0,
+    registerThenFail: false, registerRefuses: false, noLabel: false, forbid: new Set(),
+  };
+  let nextPackageId = 500;
+  let nextNumber = 340434161094042000;
   const server = createServer(async (req, res) => {
     const body = (await readBody(req)).toString("utf8");
     const url = new URL(req.url ?? "/", "http://x");
@@ -465,6 +496,63 @@ export async function startFakePlenty(opts: { username: string; password: string
       return json(res, 200, { token_type: "Bearer", expires_in: 86400, access_token: token, refresh_token: "r" });
     }
     if (req.headers.authorization !== `Bearer ${token}`) return json(res, 401, { error: "Unauthenticated." });
+    const deny = (group: string) => (shipping.forbid.has(group) ? (json(res, 403, { error: { code: 403, message: "This action is unauthorized." } }), true) : false);
+    if (req.method === "GET" && url.pathname === "/rest/orders/shipping/presets") return deny("presets") ? undefined : json(res, 200, shipping.presets);
+    if (req.method === "GET" && url.pathname === "/rest/orders/shipping/active_shipping_service_providers") return deny("providers") ? undefined : json(res, 200, shipping.providers);
+    if (req.method === "GET" && url.pathname === "/rest/orders/shipping/package_types") return deny("packageTypes") ? undefined : json(res, 200, shipping.packageTypes);
+    const ship = /^\/rest\/orders\/(\d+)\/shipping\/(packages|shipping_information|register_shipment)$/.exec(url.pathname);
+    if (ship) {
+      const [, oid, what] = ship as unknown as [string, string, string];
+      if (!orders.has(oid)) return json(res, 404, { error: "Order not found" });
+      if (what === "shipping_information" && req.method === "GET") {
+        const info = shipping.info.get(oid);
+        return info ? json(res, 200, { orderId: Number(oid), ...info }) : json(res, 404, { error: "No shipping information" });
+      }
+      if (what === "packages" && req.method === "GET") {
+        const withLabel = url.searchParams.get("with") === "labelBase64";
+        return json(res, 200, (shipping.packages.get(oid) ?? []).map(({ labelBase64, ...p }) => ({ ...p, ...(withLabel && labelBase64 ? { labelBase64 } : {}) })));
+      }
+      if (what === "packages" && req.method === "POST") {
+        if (deny("package")) return;
+        shipping.writes.push(`POST ${url.pathname} ${body}`);
+        const b = JSON.parse(body || "{}") as { packageId?: number; weight?: number };
+        const pkg = { id: nextPackageId++, orderId: Number(oid), packageId: b.packageId, weight: b.weight ?? 0, packageNumber: "" };
+        shipping.packages.set(oid, [...(shipping.packages.get(oid) ?? []), pkg]);
+        return json(res, 200, pkg);
+      }
+      if (what === "register_shipment" && req.method === "POST") {
+        if (deny("register")) return;
+        shipping.writes.push(`POST ${url.pathname}${url.search}`);
+        shipping.registerCalls++;
+        if (shipping.registerRefuses) return json(res, 200, { error: ["Versanddienstleister meldet: Adresse unvollständig"] });
+        const code = url.searchParams.get("shippingProviderCode") ?? "";
+        shipping.info.set(oid, { shippingServiceProvider: code, shippingStatus: "registered", registrationAt: "2026-12-07T10:42:00+01:00" });
+        for (const p of shipping.packages.get(oid) ?? []) {
+          if (!p.packageNumber) {
+            p.packageNumber = `00${nextNumber++}`;
+            if (!shipping.noLabel) p.labelBase64 = FAKE_LABEL_PDF.toString("base64");
+          }
+        }
+        if (shipping.registerThenFail) return json(res, 502, { error: "Bad gateway" });
+        return json(res, 200, { success: [`Auftrag ${oid} angemeldet`] });
+      }
+      return json(res, 405, { error: "method" });
+    }
+    const put = /^\/rest\/orders\/(\d+)$/.exec(url.pathname);
+    if (put && req.method === "PUT") {
+      const o = orders.get(put[1]!);
+      if (!o) return json(res, 404, { error: "Order not found" });
+      const b = JSON.parse(body || "{}") as { statusId?: number; properties?: Array<{ typeId: number; value: string }> };
+      if (b.statusId !== undefined && deny("status")) return;
+      if (b.properties && deny("profile")) return;
+      shipping.writes.push(`PUT ${url.pathname} ${body}`);
+      if (b.statusId !== undefined) o.statusId = b.statusId;
+      for (const p of b.properties ?? []) {
+        const props = ((o.properties as Array<{ typeId: number; value: string }> | undefined) ?? []).filter((x) => x.typeId !== p.typeId);
+        o.properties = [...props, { typeId: p.typeId, value: String(p.value) }];
+      }
+      return json(res, 200, o);
+    }
     if (req.method !== "GET") return json(res, 405, { error: "method" });
     if (url.pathname === "/rest/orders") {
       const external = url.searchParams.get("externalOrderId");
@@ -493,14 +581,14 @@ export async function startFakePlenty(opts: { username: string; password: string
       if (withs.length && state.refuseRelations) return json(res, 400, { error: "Unknown relation" });
       const o = orders.get(one[1]!);
       if (!o) return json(res, 404, { error: "Order not found" });
-      const { relations, documents, shippingPackages, tags, packageNumbers: _p, ...plain } = o;
-      return json(res, 200, { ...plain, ...(withs.includes("relations") ? { relations } : {}), ...(withs.includes("documents") ? { documents } : {}), ...(withs.includes("shippingPackages") ? { shippingPackages } : {}), ...(withs.includes("tags") ? { tags } : {}) });
+      const { relations, documents, shippingPackages, tags, addresses, addressRelations, packageNumbers: _p, ...plain } = o;
+      return json(res, 200, { ...plain, ...(withs.includes("relations") ? { relations } : {}), ...(withs.includes("documents") ? { documents } : {}), ...(withs.includes("shippingPackages") ? { shippingPackages } : {}), ...(withs.includes("tags") ? { tags } : {}), ...(withs.includes("addresses") ? { addresses, addressRelations } : {}) });
     }
     return json(res, 404, { error: "unknown endpoint" });
   });
   const baseUrl = await listen(server);
   return {
-    baseUrl, orders, variations, requests,
+    baseUrl, orders, variations, requests, shipping,
     get logins() { return state.logins; },
     get refuseRelations() { return state.refuseRelations; },
     set refuseRelations(v: boolean) { state.refuseRelations = v; },

@@ -50,6 +50,10 @@ import { deleteLogo, getLogo, logoVersion, previewDesign, resetDesign, saveDesig
 import { writeDesignMd, type WorkspaceTheme } from "../../packages/core/design-md.ts";
 import { caseMarketplaceOrderInfo, checkOttoConnection, deleteOttoConnection, getOttoSettings, lookupCaseMarketplaceOrder, saveOttoConnection } from "../../packages/services/marketplace-orders.ts";
 import { checkDhlConnection, deleteDhlConnection, getDhlSettings, saveDhlConnection, trackCaseParcels } from "../../packages/services/dhl-tracking.ts";
+import {
+  checkSendx, createSendxLabel, findSendxOrder, getSendxSettings, previewSendxMail, reconcileSendxMail, reconcileSendxShipment, removeSendxResendKey,
+  saveSendxSettings, sendSendxMail, sendxLabelPdf, sendxOverview,
+} from "../../packages/services/sendx.ts";
 import { attachReturnLabel, caseReturnLabels, checkDhlReturnConnection, createReturnLabel, deleteDhlReturnConnection, getDhlReturnSettings, previewReturnLabel, saveDhlReturnConnection } from "../../packages/services/dhl-returns.ts";
 import { createPhoneToken, deletePhoneConnection, getPhoneSettings, handlePhoneWebhook, phoneInvoiceRequest, phoneOrderStatus, savePhoneSettings, workspaceForToolToken } from "../../packages/services/phone.ts";
 import { AMAZON_CALLBACK_PATH, AMAZON_LOGIN_PATH, completeAmazonConsent, continueAmazonConsent, startAmazonConsent } from "../../packages/services/amazon-oauth.ts";
@@ -664,6 +668,40 @@ export async function buildServer(ctx: AppContext, opts: { logger?: boolean; eba
     return { ok: true };
   });
   app.post("/api/w/:ws/dhl-returns/check", async (req) => checkDhlReturnConnection(ctx, await actor(req)));
+  // SendX (#609F): plenty shipping label + mail to the logistics partner. Only a person; the Resend key is never returned.
+  app.get("/api/w/:ws/sendx", async (req) => sendxOverview(ctx, await actor(req)));
+  app.get("/api/w/:ws/sendx/settings", async (req) => getSendxSettings(ctx, await actor(req)));
+  app.put("/api/w/:ws/sendx/settings", async (req) => {
+    const body = parse(z.object({
+      resendApiKey: z.string().max(300).optional(), resendApiUrl: z.string().max(300).optional(), fromAddress: z.string().max(254).optional(), fromName: z.string().max(100).optional(),
+      recipients: z.string().max(2000).optional(), subjectTemplate: z.string().max(300).optional(), bodyTemplate: z.string().max(4000).optional(),
+      shippingProfileId: z.string().max(20).optional(), shippingProfileName: z.string().max(200).optional(), providerCode: z.string().max(100).optional(),
+      packageTypeId: z.string().max(20).optional(), packageTypeName: z.string().max(200).optional(), statusAfter: z.string().max(10).optional(),
+      labelsEnabled: z.boolean().optional(), mailEnabled: z.boolean().optional(),
+    }), req.body);
+    await saveSendxSettings(ctx, await actor(req), body);
+    return { ok: true };
+  });
+  app.delete("/api/w/:ws/sendx/resend", async (req) => {
+    await removeSendxResendKey(ctx, await actor(req));
+    return { ok: true };
+  });
+  app.post("/api/w/:ws/sendx/check", async (req) => checkSendx(ctx, await actor(req)));
+  app.post("/api/w/:ws/sendx/find", async (req) => findSendxOrder(ctx, await actor(req), parse(z.object({ externalOrderId: z.string().max(60), erpOrderId: z.string().max(12).optional() }), req.body)));
+  app.post("/api/w/:ws/sendx/labels", async (req) => createSendxLabel(ctx, await actor(req), parse(z.object({ externalOrderId: z.string().max(60), erpOrderId: z.string().max(12), weightKg: z.union([z.string().max(12), z.number()]), again: z.boolean().optional() }), req.body)));
+  app.post("/api/w/:ws/sendx/shipments/:id/reconcile", async (req) => reconcileSendxShipment(ctx, await actor(req), (req.params as { id: string }).id));
+  app.get("/api/w/:ws/sendx/shipments/:id/mail", async (req) => previewSendxMail(ctx, await actor(req), (req.params as { id: string }).id));
+  app.post("/api/w/:ws/sendx/shipments/:id/mail", async (req) => sendSendxMail(ctx, await actor(req), (req.params as { id: string }).id, parse(z.object({ confirm: z.boolean(), text: z.string().max(8000).optional() }), req.body)));
+  app.post("/api/w/:ws/sendx/shipments/:id/mail/resolve", async (req) => reconcileSendxMail(ctx, await actor(req), (req.params as { id: string }).id, parse(z.object({ action: z.enum(["check", "was_sent", "was_not_sent"]) }), req.body)));
+  app.get("/api/w/:ws/sendx/shipments/:id/label.pdf", async (req, reply) => {
+    const pdf = await sendxLabelPdf(ctx, await actor(req), (req.params as { id: string }).id);
+    return reply
+      .type("application/pdf")
+      .header("Content-Disposition", `attachment; filename*=UTF-8''${encodeURIComponent(pdf.name)}`)
+      .header("Content-Security-Policy", "default-src 'none'; sandbox")
+      .header("Cache-Control", "private, no-store")
+      .send(pdf.data);
+  });
   // OTTO Market API (owner), read only for the order status in the case. The secret is never returned.
   app.get("/api/w/:ws/otto-api", async (req) => getOttoSettings(ctx, await actor(req)));
   app.put("/api/w/:ws/otto-api", async (req) => {
