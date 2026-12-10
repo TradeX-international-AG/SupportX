@@ -8,14 +8,17 @@ interface Settings {
   subjectTemplate: string; bodyTemplate: string;
   shippingProfileId: string | null; shippingProfileName: string | null; providerCode: string | null; packageTypeId: string | null; packageTypeName: string | null;
   statusAfter: string; labelsEnabled: boolean; mailEnabled: boolean; rightsState: string; rightsDetail: string | null;
+  defaultCarrier: Carrier; gelAccess: boolean; gelStatus: string; gelProfileId: string | null; gelProfileName: string | null; gelService: string;
 }
+type Carrier = "plenty" | "gel";
 interface Shipment {
   id: string; externalOrderId: string; erpOrderId: string; state: string; step: string | null; packageNumber: string | null; hasLabel: boolean; labelSize: number | null;
   weightG: number | null; statusSet: boolean; statusError: string | null; error: string | null;
   facts: { name?: string; postalCode?: string; city?: string; country?: string; articles?: string };
   mailState: string; mailError: string | null; mailSentAt: string | null; mailRecipients: string[] | null; createdBy: string | null; createdAt: string;
+  carrier: Carrier; gelReleased: boolean; gelReleaseError: string | null; writebackError: string | null;
 }
-interface Overview { settings: Settings; erp: { provider: string | null; status: string | null; lastError: string | null }; missing: { label: string[]; mail: string[] }; recent: Shipment[] }
+interface Overview { settings: Settings; erp: { provider: string | null; status: string | null; lastError: string | null }; missing: { label: string[]; gel: string[]; mail: string[] }; recent: Shipment[] }
 interface Address { name1: string; name2?: string; street: string; houseNumber?: string; addressExtra?: string; postalCode: string; city: string; countryCode: string }
 interface Order {
   orderId: string; externalOrderId?: string; status?: string; salesChannelName?: string; shippingProfileId?: string; address: Address | null;
@@ -33,6 +36,9 @@ const STATE: Record<string, { label: string; cls: string }> = {
   uncertain: { label: "Unklar", cls: "pill warn" }, failed: { label: "Fehler", cls: "pill bad" }, dismissed: { label: "Geprüft", cls: "pill muted" },
 };
 const MAIL: Record<string, string> = { none: "nicht gesendet", sending: "wird gesendet", sent: "Mail gesendet", uncertain: "Mail unklar", failed: "Mail fehlgeschlagen" };
+
+const CARRIER: Record<Carrier, string> = { plenty: "DHL über plenty", gel: "GEL Express" };
+const GEL_SERVICE: Record<string, string> = { O: "Express 24", M: "Express bis 12 Uhr", "2": "Express 48", P2: "Palettiert 48", DO: "2-Mann" };
 
 const kb = (n: number | null | undefined) => (n ? `${Math.max(1, Math.round(n / 1024))} KB` : "");
 
@@ -68,6 +74,7 @@ export function SendX({ workspaceId, role }: { workspaceId: string; role: "owner
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [exists, setExists] = useState<string | null>(null);
+  const [carrier, setCarrier] = useState<Carrier | null>(null);
 
   const loadOverview = useCallback(() => api<Overview>("GET", `${base}/sendx`).then(setOverview, (e: Error) => setError(e.message)), [base]);
   useEffect(() => { setFound(null); setShipment(null); setPreview(null); void loadOverview(); }, [loadOverview]);
@@ -97,7 +104,7 @@ export function SendX({ workspaceId, role }: { workspaceId: string; role: "owner
   const createLabel = (again = false) => run("label", async () => {
     if (found?.status !== "unique") return;
     const o = found.found.order;
-    setShipment(await api<Shipment>("POST", `${base}/sendx/labels`, { externalOrderId: o.externalOrderId ?? query.trim(), erpOrderId: o.orderId, weightKg: weight, again }));
+    setShipment(await api<Shipment>("POST", `${base}/sendx/labels`, { externalOrderId: o.externalOrderId ?? query.trim(), erpOrderId: o.orderId, weightKg: weight, again, carrier: chosen }));
   });
   const reconcile = (notRegistered = false) => shipment && run("reconcile", async () => setShipment(await api<Shipment>("POST", `${base}/sendx/shipments/${shipment.id}/reconcile`, { notRegistered })));
   const reloadShipment = async (id: string) => {
@@ -120,9 +127,17 @@ export function SendX({ workspaceId, role }: { workspaceId: string; role: "owner
 
   if (!overview) return <div className="settings-scroll"><div className="settings"><p className="muted">{error ?? "Lädt …"}</p></div></div>;
   const s = overview.settings;
+  // The carrier of the shown shipment wins; else the person's choice, else the default.
+  const chosen: Carrier = carrier ?? s.defaultCarrier;
+  const via: Carrier = shipment?.carrier ?? chosen;
+  const gel = via === "gel";
+  const missing = chosen === "gel" ? overview.missing.gel : overview.missing.label;
+  const where = gel ? "bei GEL" : "in plenty";
   const order = found?.status === "unique" ? found.found.order : null;
   const registration = found?.status === "unique" ? found.found.registration : null;
-  const profileName = s.shippingProfileName || (s.shippingProfileId ? `Profil ${s.shippingProfileId}` : "nicht eingestellt");
+  const profileName = gel
+    ? s.gelProfileName || (s.gelProfileId ? `Profil ${s.gelProfileId}` : "bleibt wie es ist")
+    : s.shippingProfileName || (s.shippingProfileId ? `Profil ${s.shippingProfileId}` : "nicht eingestellt");
   const labelDone = shipment?.state === "done";
   const mailPill = !shipment ? null : shipment.mailState === "sent" ? { label: `GESENDET ${fmtDate(shipment.mailSentAt)}`, cls: "pill ok" } : shipment.mailState === "uncertain" || shipment.mailState === "sending" ? { label: "UNKLAR", cls: "pill warn" } : labelDone ? { label: "WARTET AUF DICH", cls: "pill warn" } : null;
 
@@ -132,7 +147,7 @@ export function SendX({ workspaceId, role }: { workspaceId: string; role: "owner
         <div className="sendx-main">
           <div>
             <h2 className="sendx-title">SendX</h2>
-            <p className="muted">DHL-Label aus plentymarkets erstellen und an {partner} schicken.</p>
+            <p className="muted">Versandlabel für einen plenty-Auftrag erstellen (DHL über plentymarkets oder GEL Express direkt) und an {partner} schicken.</p>
           </div>
           {error && <p className="notice bad" role="alert">{error}</p>}
 
@@ -166,12 +181,21 @@ export function SendX({ workspaceId, role }: { workspaceId: string; role: "owner
                   <p className="label">Artikel</p>
                   <table><tbody>{order.lines.map((l, i) => <tr key={i}><td>{l.quantity} ×</td><td>{l.title}</td><td className="num">{l.weightG ? formatKg(l.weightG * l.quantity) : "–"}</td></tr>)}</tbody></table>
                   <p className="label">Neues Versandprofil</p>
-                  <p><strong>{profileName}</strong> <span className="muted">(wird beim Label gesetzt)</span></p>
+                  {(s.gelAccess || chosen === "gel") && (
+                    <label>Versandweg
+                      <select value={chosen} onChange={(e) => setCarrier(e.target.value as Carrier)} disabled={!canAct || busy !== null}>
+                        <option value="plenty">{CARRIER.plenty}</option>
+                        <option value="gel">{CARRIER.gel}</option>
+                      </select>
+                    </label>
+                  )}
+                  <p><strong>{profileName}</strong> <span className="muted">{gel && !s.gelProfileId ? "(Versandprofil in plenty)" : "(wird beim Label gesetzt)"}</span></p>
                   <label>Paketgewicht in kg
                     <input value={weight} onChange={(e) => setWeight(e.target.value)} inputMode="decimal" placeholder="z. B. 17,0" disabled={!canAct} />
                   </label>
                   {!order.weightG && <p className="muted small">Gewicht nicht aus den Artikeldaten lesbar, bitte eintragen.</p>}
-                  {registration?.registered && <p className="notice warn small">In plenty schon beim Versanddienstleister angemeldet{registration.provider ? ` (${registration.provider})` : ""}. SendX meldet nicht noch einmal an, sondern holt nur das Label.</p>}
+                  {gel && <p className="muted small">GEL rechnet in ganzen kg (aufgerundet).</p>}
+                  {!gel && registration?.registered && <p className="notice warn small">In plenty schon beim Versanddienstleister angemeldet{registration.provider ? ` (${registration.provider})` : ""}. SendX meldet nicht noch einmal an, sondern holt nur das Label.</p>}
                   {found?.status === "unique" && found.found.registrationError && <p className="notice bad small">{found.found.registrationError}</p>}
                 </div>
               </div>
@@ -180,11 +204,11 @@ export function SendX({ workspaceId, role }: { workspaceId: string; role: "owner
 
           <Step n={2} title="Label erstellen" active={!!order && !labelDone} pill={shipment ? { label: `${(STATE[shipment.state]?.label ?? shipment.state).toUpperCase()} ${new Date(shipment.createdAt).toLocaleTimeString("de-DE", { hour: "2-digit", minute: "2-digit" })}`, cls: STATE[shipment.state]?.cls ?? "pill" } : null}>
             {!order && !shipment && <p className="muted small">Erst den Auftrag suchen.</p>}
-            {order && overview.missing.label.length > 0 && <p className="notice warn small">Noch nicht bereit: {overview.missing.label.join(" ")}</p>}
+            {order && missing.length > 0 && <p className="notice warn small">Noch nicht bereit: {missing.join(" ")}</p>}
             {shipment && (
               <div className="sendx-label">
                 <div className="sendx-label-preview mono">
-                  <div><strong>DHL PAKET</strong> · {profileName}</div>
+                  <div><strong>{gel ? "GEL EXPRESS" : "DHL PAKET"}</strong> · {gel ? GEL_SERVICE[s.gelService] ?? s.gelService : profileName}</div>
                   <div>An: {[shipment.facts.name, [shipment.facts.postalCode, shipment.facts.city].filter(Boolean).join(" ")].filter(Boolean).join(", ") || "–"}</div>
                   <div className="sendx-barcode" aria-hidden="true" />
                   <div>{shipment.packageNumber ?? "Sendungsnummer folgt"}</div>
@@ -193,14 +217,23 @@ export function SendX({ workspaceId, role }: { workspaceId: string; role: "owner
                 <div className="stack">
                   <p className="label">Sendungsnummer</p>
                   <p className="mono">{shipment.packageNumber ?? "–"}</p>
-                  <p className="label">In plenty</p>
-                  <p>{shipment.state === "done" ? `Paket angelegt, Versand angemeldet${shipment.statusSet ? `, Status ${s.statusAfter}` : ""}` : shipment.state === "registered" ? "Versand angemeldet, Label fehlt noch" : shipment.state === "uncertain" ? "Unklar, bitte prüfen" : shipment.state === "failed" ? "Nicht angemeldet" : "Läuft …"}</p>
+                  <p className="label">{gel ? "Bei GEL und in plenty" : "In plenty"}</p>
+                  <p>{shipment.state === "done"
+                    ? gel
+                      ? `Sendung bei GEL ${shipment.gelReleased ? "abholbereit" : "angelegt"}${shipment.writebackError ? "" : ", Sendungsnummer im plenty-Auftrag"}${shipment.statusSet ? `, Status ${s.statusAfter}` : ""}`
+                      : `Paket angelegt, Versand angemeldet${shipment.statusSet ? `, Status ${s.statusAfter}` : ""}`
+                    : shipment.state === "registered" ? "Versand angemeldet, Label fehlt noch" : shipment.state === "uncertain" ? "Unklar, bitte prüfen" : shipment.state === "failed" ? (gel ? "Nicht angelegt" : "Nicht angemeldet") : "Läuft …"}</p>
+                  {shipment.gelReleaseError && !shipment.gelReleased && <p className="notice warn small">{shipment.gelReleaseError}</p>}
+                  {shipment.writebackError && <p className="notice warn small">{shipment.writebackError}</p>}
                   {shipment.statusError && <p className="notice warn small">{shipment.statusError}</p>}
                   {shipment.error && shipment.state !== "done" && <p className={shipment.state === "failed" ? "notice bad small" : "notice warn small"}>{shipment.error}</p>}
                   <div className="row wrap">
                     {shipment.hasLabel && <a className="button" href={`${base}/sendx/shipments/${shipment.id}/label.pdf`}>Label als PDF</a>}
-                    {canAct && (shipment.state === "uncertain" || shipment.state === "registered") && <button className="primary" disabled={busy !== null} onClick={() => void reconcile()}>{busy === "reconcile" ? "Prüft …" : "In plenty prüfen"}</button>}
-                    {canAct && shipment.state === "uncertain" && <button disabled={busy !== null} onClick={() => { if (window.confirm("Hast du in plentymarkets nachgesehen und der Auftrag ist dort NICHT beim Versanddienstleister angemeldet? Dann gibt SendX den Auftrag für ein neues Label frei.")) void reconcile(true); }}>In plenty geprüft: nicht angemeldet</button>}
+                    {canAct && (shipment.state === "uncertain" || shipment.state === "registered") && <button className="primary" disabled={busy !== null} onClick={() => void reconcile()}>{busy === "reconcile" ? "Prüft …" : gel ? "Bei GEL prüfen" : "In plenty prüfen"}</button>}
+                    {canAct && gel && shipment.state === "done" && !shipment.gelReleased && <button className="primary" disabled={busy !== null} onClick={() => void reconcile()}>{busy === "reconcile" ? "Setzt …" : "Bei GEL abholbereit setzen"}</button>}
+                    {canAct && shipment.state === "uncertain" && (gel
+                      ? <button disabled={busy !== null} onClick={() => { if (window.confirm("Hast du in GELISA nachgesehen und dort gibt es zu diesem Auftrag KEINE Sendung? Dann gibt SendX den Auftrag für ein neues Label frei.")) void reconcile(true); }}>In GELISA geprüft: nicht angelegt</button>
+                      : <button disabled={busy !== null} onClick={() => { if (window.confirm("Hast du in plentymarkets nachgesehen und der Auftrag ist dort NICHT beim Versanddienstleister angemeldet? Dann gibt SendX den Auftrag für ein neues Label frei.")) void reconcile(true); }}>In plenty geprüft: nicht angemeldet</button>)}
                   </div>
                 </div>
               </div>
@@ -212,9 +245,9 @@ export function SendX({ workspaceId, role }: { workspaceId: string; role: "owner
               </div>
             )}
             {order && canAct && (!shipment || shipment.state === "failed" || shipment.state === "dismissed") && (
-              <div className="row"><button className="primary" disabled={busy !== null || overview.missing.label.length > 0 || !weight.trim()} onClick={() => void createLabel()}>{busy === "label" ? "Erstellt …" : "Label erstellen"}</button></div>
+              <div className="row"><button className="primary" disabled={busy !== null || missing.length > 0 || !weight.trim()} onClick={() => void createLabel()}>{busy === "label" ? "Erstellt …" : chosen === "gel" ? "GEL-Label erstellen" : "Label erstellen"}</button></div>
             )}
-            <p className="muted small">Ein zweites Label für diesen Auftrag braucht eine extra Bestätigung. Bei Zeitüberschreitung: „vielleicht erstellt, in plenty prüfen“, kein neuer Versuch.</p>
+            <p className="muted small">Ein zweites Label für diesen Auftrag braucht eine extra Bestätigung. Bei Zeitüberschreitung: „vielleicht erstellt, {where} prüfen“, kein neuer Versuch.</p>
           </Step>
 
           <Step n={3} title={`Mail an ${partner}`} active={labelDone && shipment?.mailState !== "sent"} pill={mailPill}>
@@ -262,7 +295,7 @@ export function SendX({ workspaceId, role }: { workspaceId: string; role: "owner
                   <button className="link" onClick={() => { setQuery(r.externalOrderId); void search(r.erpOrderId, r.externalOrderId); }} disabled={!canAct || busy !== null}>
                     <strong>{r.erpOrderId}</strong> · {r.facts.articles ?? r.externalOrderId}
                   </button>
-                  <div className="muted small">{STATE[r.state]?.label ?? r.state}{r.state === "done" ? ` · ${MAIL[r.mailState] ?? r.mailState}` : ""} · {fmtDate(r.createdAt)}</div>
+                  <div className="muted small">{r.carrier === "gel" ? "GEL · " : ""}{STATE[r.state]?.label ?? r.state}{r.state === "done" ? ` · ${MAIL[r.mailState] ?? r.mailState}` : ""} · {fmtDate(r.createdAt)}</div>
                 </li>
               ))}
             </ul>
@@ -272,6 +305,7 @@ export function SendX({ workspaceId, role }: { workspaceId: string; role: "owner
             <div className="kv"><span>plentymarkets</span><span className={overview.erp.provider === "plentymarkets" ? (overview.erp.status === "error" ? "pill bad" : "pill ok") : "pill bad"}>{overview.erp.provider === "plentymarkets" ? (overview.erp.status === "error" ? "Fehler" : "Verbunden") : "Fehlt"}</span></div>
             <div className="kv"><span>Rechte: Versand anmelden</span><span className={s.rightsState === "ok" ? "pill ok" : s.rightsState === "missing" ? "pill bad" : "pill warn"}>{s.rightsState === "ok" ? "In Ordnung" : s.rightsState === "missing" ? "Fehlt" : s.rightsState === "read_ok" ? "Lesen ok" : "Ungeprüft"}</span></div>
             <div className="kv"><span>Resend{s.fromAddress ? ` ${s.fromAddress.split("@")[1]}` : ""}</span><span className={s.resendStatus === "ok" ? "pill ok" : s.resendStatus === "error" ? "pill bad" : s.resendKey ? "pill warn" : "pill bad"}>{s.resendStatus === "ok" ? "Verbunden" : s.resendStatus === "error" ? "Fehler" : s.resendKey ? "Ungeprüft" : "Fehlt"}</span></div>
+            {(s.gelAccess || s.defaultCarrier === "gel") && <div className="kv"><span>GEL Express</span><span className={s.gelStatus === "ok" ? "pill ok" : s.gelStatus === "error" ? "pill bad" : s.gelAccess ? "pill warn" : "pill bad"}>{s.gelStatus === "ok" ? "Verbunden" : s.gelStatus === "error" ? "Fehler" : s.gelAccess ? "Ungeprüft" : "Fehlt"}</span></div>}
             <div className="kv"><span>Echte Labels</span><span className={s.labelsEnabled ? "pill ok" : "pill muted"}>{s.labelsEnabled ? "An" : "Aus"}</span></div>
             <div className="kv"><span>Mailversand</span><span className={s.mailEnabled ? "pill ok" : "pill muted"}>{s.mailEnabled ? "An" : "Aus"}</span></div>
             {s.rightsDetail && <p className="notice bad small">{s.rightsDetail}</p>}

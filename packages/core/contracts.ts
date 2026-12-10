@@ -452,7 +452,8 @@ export interface ErpShippingApi {
   shippingInformation(orderId: string): Promise<ShippingRegistration>;
   packages(orderId: string, withLabel: boolean): Promise<ShippingPackageFact[]>;
   setShippingProfile(orderId: string, profileId: string): Promise<void>;
-  createPackage(orderId: string, input: { packageTypeId: string; weightG: number }): Promise<ShippingPackageFact>;
+  /** `packageNumber`: a number from a carrier outside the ERP (e.g. GEL Express), kept as tracking in the order. */
+  createPackage(orderId: string, input: { packageTypeId: string; weightG: number; packageNumber?: string }): Promise<ShippingPackageFact>;
   registerShipment(orderId: string, providerCode: string): Promise<{ messages: string[] }>;
   setStatus(orderId: string, statusId: number): Promise<void>;
 }

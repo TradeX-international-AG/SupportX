@@ -137,7 +137,8 @@ describe("SendX: plenty label and mail to the logistics partner (test doubles)",
 
     const overview = await sendxOverview(ctx, s.viewer);
     assert.equal(overview.recent.find((r) => r.id === label.id)!.mailState, "sent");
-    assert.deepEqual(overview.missing, { label: [], mail: [] });
+    assert.deepEqual({ label: overview.missing.label, mail: overview.missing.mail }, { label: [], mail: [] });
+    assert.equal(overview.missing.gel.length, 2, "GEL not set up here");
     const actions = await many<{ action: string }>(ctx.db, "SELECT action FROM audit_events WHERE workspace_id = $1 AND action LIKE 'sendx.%' ORDER BY created_at", [s.workspaceId]);
     assert.ok(actions.some((a) => a.action === "sendx.label_created") && actions.some((a) => a.action === "sendx.mail_sent"));
   });

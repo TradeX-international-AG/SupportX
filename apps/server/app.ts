@@ -52,7 +52,7 @@ import { caseMarketplaceOrderInfo, checkOttoConnection, deleteOttoConnection, ge
 import { checkDhlConnection, deleteDhlConnection, getDhlSettings, saveDhlConnection, trackCaseParcels } from "../../packages/services/dhl-tracking.ts";
 import {
   checkSendx, createSendxLabel, findSendxOrder, getSendxSettings, previewSendxMail, reconcileSendxMail, reconcileSendxShipment, removeSendxResendKey,
-  saveSendxSettings, sendSendxMail, sendxLabelPdf, sendxOverview,
+  saveSendxSettings, sendSendxMail, sendxLabelPdf, sendxOverview, saveSendxGel, removeSendxGel, checkSendxGel,
 } from "../../packages/services/sendx.ts";
 import { attachReturnLabel, caseReturnLabels, checkDhlReturnConnection, createReturnLabel, deleteDhlReturnConnection, getDhlReturnSettings, previewReturnLabel, saveDhlReturnConnection } from "../../packages/services/dhl-returns.ts";
 import { createPhoneToken, deletePhoneConnection, getPhoneSettings, handlePhoneWebhook, phoneInvoiceRequest, phoneOrderStatus, savePhoneSettings, workspaceForToolToken } from "../../packages/services/phone.ts";
@@ -687,8 +687,23 @@ export async function buildServer(ctx: AppContext, opts: { logger?: boolean; eba
     return { ok: true };
   });
   app.post("/api/w/:ws/sendx/check", async (req) => checkSendx(ctx, await actor(req)));
+  app.put("/api/w/:ws/sendx/gel", async (req) => {
+    const party = z.object({ name1: z.string().max(100).optional(), name2: z.string().max(100).optional(), street: z.string().max(100).optional(), postalCode: z.string().max(10).optional(), city: z.string().max(100).optional(), countryCode: z.string().max(2).optional() });
+    const body = parse(z.object({
+      apiKey: z.string().max(200).optional(), depot: z.string().max(9).optional(), customerNo: z.string().max(12).optional(), apiUrl: z.string().max(300).optional(),
+      service: z.string().max(3).optional(), extraServices: z.string().max(10).optional(), insuranceValue: z.string().max(13).optional(), sender: party.optional(),
+      profileId: z.string().max(9).optional(), profileName: z.string().max(200).optional(), defaultCarrier: z.enum(["plenty", "gel"]).optional(),
+    }), req.body);
+    await saveSendxGel(ctx, await actor(req), body);
+    return { ok: true };
+  });
+  app.delete("/api/w/:ws/sendx/gel", async (req) => {
+    await removeSendxGel(ctx, await actor(req));
+    return { ok: true };
+  });
+  app.post("/api/w/:ws/sendx/gel/check", async (req) => checkSendxGel(ctx, await actor(req)));
   app.post("/api/w/:ws/sendx/find", async (req) => findSendxOrder(ctx, await actor(req), parse(z.object({ externalOrderId: z.string().max(60), erpOrderId: z.string().max(12).optional() }), req.body)));
-  app.post("/api/w/:ws/sendx/labels", async (req) => createSendxLabel(ctx, await actor(req), parse(z.object({ externalOrderId: z.string().max(60), erpOrderId: z.string().max(12), weightKg: z.union([z.string().max(12), z.number()]), again: z.boolean().optional() }), req.body)));
+  app.post("/api/w/:ws/sendx/labels", async (req) => createSendxLabel(ctx, await actor(req), parse(z.object({ externalOrderId: z.string().max(60), erpOrderId: z.string().max(12), weightKg: z.union([z.string().max(12), z.number()]), again: z.boolean().optional(), carrier: z.enum(["plenty", "gel"]).optional() }), req.body)));
   app.post("/api/w/:ws/sendx/shipments/:id/reconcile", async (req) => reconcileSendxShipment(ctx, await actor(req), (req.params as { id: string }).id, parse(z.object({ notRegistered: z.boolean().optional() }), req.body ?? {})));
   app.get("/api/w/:ws/sendx/shipments/:id/mail", async (req) => previewSendxMail(ctx, await actor(req), (req.params as { id: string }).id));
   app.post("/api/w/:ws/sendx/shipments/:id/mail", async (req) => sendSendxMail(ctx, await actor(req), (req.params as { id: string }).id, parse(z.object({ confirm: z.boolean(), text: z.string().max(8000).optional() }), req.body)));

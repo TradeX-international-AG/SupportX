@@ -238,6 +238,18 @@ Ticket #609F, plan `docs/plans/sendx-609F-plan.md`. Logic in `packages/services/
 - **Rights of the plenty REST user:** orders view and edit (shipping profile, status), shipping packages create/view, register shipment, shipping information view, shipping profiles / providers / package types view.
 - **Status:** tested only against the local test doubles (`startFakePlenty` shipping routes in `packages/testing/fake-marketplaces.ts`, `startFakeResend` in `packages/testing/fake-resend.ts`). No live register_shipment and no real mail yet; the shape of `SimpleRestResponse` and of `active_shipping_service_providers` is not documented and only mapped defensively.
 
+
+## SendX: GEL Express direct (0.37.0)
+
+Source: "GEL Daten Import API", Spezifikation 3.3 (25.11.2024), handed over by GEL's system partner; there is no public documentation. Implemented in `packages/connectors/gel/import.ts`, tested only against `packages/testing/fake-gel.ts`.
+
+- One URL `https://www.service.equicon.de/gel/api/import`, GET or POST; SupportX sends POST form-encoded so the key never stands in a URL. Authentication `key`, `depot`, `knr`; function in `function`.
+- Answer XML: `status` OK|FAILED, `hints` (only on FAILED), `snr`, `labeldata` (base64 PDF for a label printer). FAILED is a definite refusal; a timeout, 5xx or unreadable answer after `create`/`modify`/`export` is "unclear".
+- Flow: optional plenty shipping profile → `create` with `export=n` (no status yet), sender reference `SendX <marketplace no> <8 chars of the run id>` (unique per run) → label stored → `export` (status "abholbereit", repeatable) → plenty `POST /rest/orders/{id}/shipping/packages` with `packageNumber` = GEL number (verified in the plenty OpenAPI 10.12.) → order status.
+- There is no read function. An unclear `create` is settled with `modify` and the stored request on the same reference: OK returns number + label; FAILED "Sendung nicht gefunden" means not created (released after 10 minutes or when a person checked GELISA); other FAILED stays unclear for a person.
+- Fields: sender name/street/zip/town/country from the settings (pickup address), receiver from the plenty delivery address; countries as GEL postal codes (D, A, F, …, only the relations of spec 8.4); one colli, weight in whole kg rounded up, article title on the label; service `srv` (default O = Express 24), optional extra services E/T/V/U/Z (avis A and Altgeräte X need more fields, not supported), optional insurance value.
+- "Prüfen" uses `calculate`, which stores nothing at GEL (it needs "Anzeige Preise" for the customer; a FAILED hint is shown as is).
+- Not verified live: GEL's exact behaviour of `modify` after an unclear create, the 401/FAILED form of a wrong key, label size.
 ## Shared implementation rules
 
 1. Capabilities start disabled and become available only after implementation and account validation.

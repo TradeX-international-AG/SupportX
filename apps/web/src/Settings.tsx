@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { AmazonListingsCard } from "./AmazonListingsSettings.tsx";
 import { DhlTrackingCard } from "./DhlTracking.tsx";
 import { DhlReturnsCard } from "./DhlReturns.tsx";
-import { SendxSettingsCard } from "./SendxSettings.tsx";
+import { GelSettingsCard, SendxSettingsCard } from "./SendxSettings.tsx";
 import { PhoneHotlineCard } from "./PhoneHotline.tsx";
 import { api, fmtDate, PLATFORM_LABEL, ROLE_HINT, ROLE_LABEL } from "./api.ts";
 import { INTENT_LABEL } from "./Inbox.tsx";
@@ -202,6 +202,7 @@ export function Settings({ workspaceId, role }: { workspaceId: string; role: Rol
       <DhlTrackingCard base={base} owner={owner} />
       <DhlReturnsCard base={base} owner={owner} />
       <SendxSettingsCard base={base} owner={owner} />
+      <GelSettingsCard base={base} owner={owner} />
       <PhoneHotlineCard base={base} owner={owner} />
       </>}
 

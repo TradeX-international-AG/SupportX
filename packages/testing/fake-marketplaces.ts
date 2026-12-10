@@ -515,8 +515,8 @@ export async function startFakePlenty(opts: { username: string; password: string
       if (what === "packages" && req.method === "POST") {
         if (deny("package")) return;
         shipping.writes.push(`POST ${url.pathname} ${body}`);
-        const b = JSON.parse(body || "{}") as { packageId?: number; weight?: number };
-        const pkg = { id: nextPackageId++, orderId: Number(oid), packageId: b.packageId, weight: b.weight ?? 0, packageNumber: "" };
+        const b = JSON.parse(body || "{}") as { packageId?: number; weight?: number; packageNumber?: string };
+        const pkg = { id: nextPackageId++, orderId: Number(oid), packageId: b.packageId, weight: b.weight ?? 0, packageNumber: b.packageNumber ?? "" };
         shipping.packages.set(oid, [...(shipping.packages.get(oid) ?? []), pkg]);
         return json(res, 200, pkg);
       }

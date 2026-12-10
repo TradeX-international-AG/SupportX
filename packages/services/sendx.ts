@@ -1,9 +1,11 @@
 import type { ErpShippingApi, ShippingOption, ShippingOrderFacts } from "../core/contracts.ts";
 import { parseRecipients } from "../core/forward.ts";
 import {
+  carrierName,
   fillTemplate,
   formatKg,
   labelFileName,
+  MAX_GEL_WEIGHT_G,
   MAX_SENDX_RECIPIENTS,
   parseKg,
   parseStatusId,
@@ -11,7 +13,9 @@ import {
   SENDX_DEFAULT_SUBJECT,
   unknownPlaceholders,
   validExternalOrderId,
+  type SendxCarrier,
 } from "../core/sendx.ts";
+import { GEL_EXTRA_OK, GEL_SERVICES, GelClient, gelCountry, GelRefusal, gelShipmentParams, validGelKey, type GelParty, type GelShipment } from "../connectors/gel/import.ts";
 import { HttpError } from "../connectors/http.ts";
 import { ResendClient, validResendKey } from "../connectors/resend/mail.ts";
 import { many, one, withTx, type Queryable } from "../storage/db.ts";
@@ -81,6 +85,20 @@ interface SettingsRow {
   mail_enabled: boolean;
   rights_state: string;
   rights_detail: string | null;
+  default_carrier: SendxCarrier;
+  gel_secret_id: string | null;
+  gel_api_url: string | null;
+  gel_depot: string | null;
+  gel_customer_no: string | null;
+  gel_status: string;
+  gel_error: string | null;
+  gel_checked_at: Date | null;
+  gel_service: string;
+  gel_extra_services: string | null;
+  gel_insurance_value: string | null;
+  gel_sender: Partial<GelParty>;
+  gel_profile_id: string | null;
+  gel_profile_name: string | null;
 }
 
 async function loadSettings(q: Queryable, workspaceId: string): Promise<SettingsRow | null> {
@@ -109,6 +127,20 @@ export interface SendxSettings {
   mailEnabled: boolean;
   rightsState: string;
   rightsDetail: string | null;
+  /** Carrier preselected in the tab. */
+  defaultCarrier: SendxCarrier;
+  /** GEL key, depot and customer number stored (none of them is sent to the browser). */
+  gelAccess: boolean;
+  gelStatus: string;
+  gelError: string | null;
+  gelCheckedAt: Date | null;
+  gelService: string;
+  gelExtraServices: string | null;
+  gelInsuranceValue: string | null;
+  /** Pickup address printed as sender on the GEL label. */
+  gelSender: Partial<GelParty>;
+  gelProfileId: string | null;
+  gelProfileName: string | null;
 }
 
 function settingsView(row: SettingsRow | null): SendxSettings {
@@ -133,6 +165,17 @@ function settingsView(row: SettingsRow | null): SendxSettings {
     mailEnabled: !!row?.mail_enabled,
     rightsState: row?.rights_state ?? "unchecked",
     rightsDetail: row?.rights_detail ?? null,
+    defaultCarrier: row?.default_carrier ?? "plenty",
+    gelAccess: !!(row?.gel_secret_id && row.gel_depot && row.gel_customer_no),
+    gelStatus: row?.gel_status ?? "none",
+    gelError: row?.gel_error ?? null,
+    gelCheckedAt: row?.gel_checked_at ?? null,
+    gelService: row?.gel_service ?? "O",
+    gelExtraServices: row?.gel_extra_services ?? null,
+    gelInsuranceValue: row?.gel_insurance_value ?? null,
+    gelSender: row?.gel_sender ?? {},
+    gelProfileId: row?.gel_profile_id ?? null,
+    gelProfileName: row?.gel_profile_name ?? null,
   };
 }
 
@@ -268,6 +311,119 @@ async function resendFor(ctx: AppContext, q: Queryable, row: SettingsRow): Promi
   }
 }
 
+// ---------------------------------------------------------------------------
+// GEL Express (direct, GEL Daten Import API)
+
+export interface SendxGelInput {
+  /** Empty = keep. Key, depot and customer number are never sent back. */
+  apiKey?: string;
+  depot?: string;
+  customerNo?: string;
+  apiUrl?: string;
+  service?: string;
+  extraServices?: string;
+  insuranceValue?: string;
+  sender?: Partial<GelParty>;
+  profileId?: string;
+  profileName?: string;
+  defaultCarrier?: SendxCarrier;
+}
+
+function senderComplete(p: Partial<GelParty>): p is GelParty {
+  return !!(p.name1 && p.street && p.postalCode && p.city && p.countryCode && gelCountry(p.countryCode));
+}
+
+/** Owner only. Fields left out keep their stored value. */
+export async function saveSendxGel(ctx: AppContext, actor: Actor, input: SendxGelInput): Promise<void> {
+  humanOnly(actor, ["owner"]);
+  const before = await loadSettings(ctx.db, actor.workspaceId);
+  const newKey = clean(input.apiKey, 200);
+  if (newKey && !validGelKey(newKey)) throw new ServiceError(400, "INVALID", "Der GEL-API-Key hat nicht das erwartete Format (nur Buchstaben und Ziffern).");
+  const depot = clean(input.depot, 9) ?? before?.gel_depot ?? null;
+  const customerNo = clean(input.customerNo, 12) ?? before?.gel_customer_no ?? null;
+  if (depot && !/^\d{1,9}$/.test(depot)) throw new ServiceError(400, "INVALID", "Die Depot-Nummer von GEL ist eine Zahl.");
+  if (customerNo && !/^\d{1,12}$/.test(customerNo)) throw new ServiceError(400, "INVALID", "Die Kundennummer von GEL ist eine Zahl.");
+  const secretChange = !!newKey || (input.depot !== undefined && depot !== before?.gel_depot) || (input.customerNo !== undefined && customerNo !== before?.gel_customer_no);
+  if (newKey && (!depot || !customerNo)) throw new ServiceError(400, "INVALID", "Zum GEL-API-Key gehören Depot- und Kundennummer.");
+  const apiUrl = input.apiUrl !== undefined ? clean(input.apiUrl, 300) : before?.gel_api_url ?? null;
+  if (apiUrl) {
+    try {
+      new GelClient({ apiKey: newKey ?? "0000000000000000", depot: depot ?? "1", customerNo: customerNo ?? "1", apiUrl, allowTestEndpoints: ctx.config.ALLOW_TEST_ENDPOINTS });
+    } catch (error) {
+      throw new ServiceError(400, "INVALID", (error as Error).message);
+    }
+  }
+  const service = input.service !== undefined ? clean(input.service, 3) ?? "O" : before?.gel_service ?? "O";
+  if (!GEL_SERVICES.some((x) => x.id === service)) throw new ServiceError(400, "INVALID", `Unbekannte GEL-Leistung. Möglich: ${GEL_SERVICES.map((x) => `${x.id} (${x.name})`).join(", ")}.`);
+  const extra = input.extraServices !== undefined ? clean(input.extraServices, 10)?.toUpperCase() ?? null : before?.gel_extra_services ?? null;
+  if (extra && !GEL_EXTRA_OK.test(extra)) throw new ServiceError(400, "INVALID", "Sonderleistungen: nur E, T, V, U oder Z. Avis (A) und Altgeräte (X) brauchen weitere Angaben und gehen hier noch nicht.");
+  const insurance = input.insuranceValue !== undefined ? clean(input.insuranceValue, 13)?.replace(",", ".") ?? null : before?.gel_insurance_value ?? null;
+  if (insurance && !/^\d{1,10}(\.\d{1,2})?$/.test(insurance)) throw new ServiceError(400, "INVALID", "Versicherungswert in Euro, z. B. 500 oder 500,00.");
+  let sender = before?.gel_sender ?? {};
+  if (input.sender) {
+    const t = (v: string | undefined, max: number) => clean(v, max) ?? undefined;
+    sender = {
+      name1: t(input.sender.name1, 100), name2: t(input.sender.name2, 100), street: t(input.sender.street, 100),
+      postalCode: t(input.sender.postalCode, 10), city: t(input.sender.city, 100), countryCode: t(input.sender.countryCode, 2)?.toUpperCase(),
+    };
+    if (sender.countryCode && !gelCountry(sender.countryCode)) throw new ServiceError(400, "INVALID", "Das Absenderland kennt GEL Express nicht (zweistellig, z. B. DE).");
+  }
+  const profileId = input.profileId !== undefined ? clean(input.profileId, 9) : before?.gel_profile_id ?? null;
+  if (profileId && !/^\d{1,9}$/.test(profileId)) throw new ServiceError(400, "INVALID", "Die Versandprofil-ID ist eine Zahl.");
+  const profileName = input.profileName !== undefined ? clean(input.profileName, 200) : profileId === (before?.gel_profile_id ?? null) ? before?.gel_profile_name ?? null : null;
+  const carrier = input.defaultCarrier ?? before?.default_carrier ?? "plenty";
+  if (carrier !== "plenty" && carrier !== "gel") throw new ServiceError(400, "INVALID", "Unbekannter Versandweg.");
+
+  await withTx(ctx.db, async (tx) => {
+    const secretId = newKey ? await ctx.secrets.store(tx, actor.workspaceId, "gel", newKey) : before?.gel_secret_id ?? null;
+    await tx.query("INSERT INTO sendx_settings (workspace_id, subject_template, body_template) VALUES ($1, $2, $3) ON CONFLICT (workspace_id) DO NOTHING", [actor.workspaceId, SENDX_DEFAULT_SUBJECT, SENDX_DEFAULT_BODY]);
+    await tx.query(
+      `UPDATE sendx_settings SET gel_secret_id = $2, gel_depot = $3, gel_customer_no = $4, gel_api_url = $5, gel_service = $6, gel_extra_services = $7,
+         gel_insurance_value = $8, gel_sender = $9, gel_profile_id = $10, gel_profile_name = $11, default_carrier = $12,
+         gel_status = CASE WHEN $13 THEN (CASE WHEN $2::uuid IS NULL THEN 'none' ELSE 'configured' END) ELSE gel_status END,
+         gel_error = CASE WHEN $13 THEN NULL ELSE gel_error END, gel_checked_at = CASE WHEN $13 THEN NULL ELSE gel_checked_at END, updated_at = now()
+       WHERE workspace_id = $1`,
+      [actor.workspaceId, secretId, depot, customerNo, apiUrl, service, extra, insurance, JSON.stringify(sender), profileId, profileName, carrier, secretChange],
+    );
+    if (newKey && before?.gel_secret_id) await tx.query("DELETE FROM secrets WHERE workspace_id = $1 AND id = $2", [actor.workspaceId, before.gel_secret_id]);
+    await audit(tx, actor, "sendx.gel_saved", "workspace", actor.workspaceId, { keyReplaced: !!newKey, accountChanged: secretChange, service, extra, insurance, profileId, defaultCarrier: carrier });
+  });
+}
+
+/** Removes the GEL key with depot and customer number (owner). */
+export async function removeSendxGel(ctx: AppContext, actor: Actor): Promise<void> {
+  humanOnly(actor, ["owner"]);
+  await withTx(ctx.db, async (tx) => {
+    const row = await loadSettings(tx, actor.workspaceId);
+    if (!row?.gel_secret_id) throw new ServiceError(404, "NOT_FOUND", "Kein GEL-Zugang hinterlegt.");
+    await tx.query("UPDATE sendx_settings SET gel_secret_id = NULL, gel_depot = NULL, gel_customer_no = NULL, gel_status = 'none', gel_error = NULL, gel_checked_at = NULL, default_carrier = 'plenty', updated_at = now() WHERE workspace_id = $1", [actor.workspaceId]);
+    await tx.query("DELETE FROM secrets WHERE workspace_id = $1 AND id = $2", [actor.workspaceId, row.gel_secret_id]);
+    await audit(tx, actor, "sendx.gel_removed", "workspace", actor.workspaceId);
+  });
+}
+
+async function gelFor(ctx: AppContext, q: Queryable, row: SettingsRow | null): Promise<GelClient> {
+  if (!row?.gel_secret_id || !row.gel_depot || !row.gel_customer_no) throw new ServiceError(409, "NOT_CONNECTED", "Für GEL Express sind API-Key, Depot- und Kundennummer noch nicht hinterlegt (Einstellungen → SendX).");
+  const key = await ctx.secrets.read(q, row.workspace_id, row.gel_secret_id);
+  try {
+    return new GelClient({ apiKey: key, depot: row.gel_depot, customerNo: row.gel_customer_no, apiUrl: row.gel_api_url ?? undefined, allowTestEndpoints: ctx.config.ALLOW_TEST_ENDPOINTS });
+  } catch (error) {
+    throw new ServiceError(409, "NOT_CONNECTED", (error as Error).message);
+  }
+}
+
+/** "GEL prüfen": a calculation only (GEL stores nothing). Owner. */
+export async function checkSendxGel(ctx: AppContext, actor: Actor): Promise<{ ok: boolean; detail: string }> {
+  humanOnly(actor, ["owner"]);
+  const row = await loadSettings(ctx.db, actor.workspaceId);
+  const client = await gelFor(ctx, ctx.db, row);
+  const sender = row!.gel_sender ?? {};
+  const result = await client.checkAccess({ countryCode: sender.countryCode ?? "DE", postalCode: sender.postalCode ?? "76189", service: row!.gel_service });
+  await ctx.db.query("UPDATE sendx_settings SET gel_status = $2, gel_error = $3, gel_checked_at = now() WHERE workspace_id = $1", [actor.workspaceId, result.ok ? "ok" : "error", result.ok ? null : result.detail]);
+  await audit(ctx.db, actor, "sendx.gel_checked", "workspace", actor.workspaceId, { ok: result.ok });
+  return result;
+}
+
 async function shippingApi(ctx: AppContext, workspaceId: string): Promise<ErpShippingApi> {
   const erp = await loadErpConnection(ctx.db, workspaceId);
   if (!erp || erp.provider !== "plentymarkets") throw new ServiceError(409, "NO_ERP", "SendX braucht eine plentymarkets-Verbindung (Einstellungen → Anbindungen → Warenwirtschaft).");
@@ -352,6 +508,11 @@ interface ShipmentRow {
   mail_started_at: Date | null;
   mail_claimed_at: Date | null;
   mail_sent_at: Date | null;
+  carrier: SendxCarrier;
+  gel_request: GelShipment | null;
+  gel_released: boolean;
+  gel_release_error: string | null;
+  erp_writeback_error: string | null;
   created_by: string;
   created_at: Date;
   updated_at: Date;
@@ -384,13 +545,19 @@ export interface ShipmentInfo {
   mailError: string | null;
   mailSentAt: Date | null;
   mailRecipients: string[] | null;
+  carrier: SendxCarrier;
+  /** GEL only: status "abholbereit" set at GEL. */
+  gelReleased: boolean;
+  gelReleaseError: string | null;
+  /** GEL only: the number could not be written back to plenty. */
+  writebackError: string | null;
   createdBy: string | null;
   createdAt: Date;
 }
 
-const SHIPMENT_COLUMNS = "s.id, s.external_order_id, s.erp_order_id, s.state, s.step, s.package_number, s.label_pdf IS NOT NULL AS has_label, octet_length(s.label_pdf) AS label_size, s.weight_g, s.status_set, s.status_error, s.error_detail, s.facts, s.mail_state, s.mail_error, s.mail_sent_at, s.mail_recipients, s.mail_started_at, s.mail_claimed_at, s.created_at, u.display_name AS created_by";
+const SHIPMENT_COLUMNS = "s.id, s.external_order_id, s.erp_order_id, s.state, s.step, s.package_number, s.label_pdf IS NOT NULL AS has_label, octet_length(s.label_pdf) AS label_size, s.weight_g, s.status_set, s.status_error, s.error_detail, s.facts, s.mail_state, s.mail_error, s.mail_sent_at, s.mail_recipients, s.mail_started_at, s.mail_claimed_at, s.carrier, s.gel_released, s.gel_release_error, s.erp_writeback_error, s.created_at, u.display_name AS created_by";
 
-type InfoRow = Omit<ShipmentRow, "label_pdf" | "created_by"> & { has_label: boolean; label_size: number | null; created_by: string | null };
+type InfoRow = Omit<ShipmentRow, "label_pdf" | "created_by" | "gel_request"> & { has_label: boolean; label_size: number | null; created_by: string | null };
 
 /** A send or check that took the mail and never wrote a result. */
 function mailStale(r: { mail_state: string; mail_claimed_at: Date | null; mail_started_at: Date | null }, now: Date): boolean {
@@ -407,7 +574,8 @@ function info(r: InfoRow, now: Date): ShipmentInfo {
     id: r.id, externalOrderId: r.external_order_id, erpOrderId: r.erp_order_id, state: r.state, step: r.step, packageNumber: r.package_number,
     hasLabel: r.has_label, labelSize: r.label_size, weightG: r.weight_g, statusSet: r.status_set, statusError: r.status_error, error: r.error_detail,
     facts: r.facts ?? {}, mailState: staleMail ? "uncertain" : r.mail_state, mailError: staleMail ? "Keine Antwort von Resend erhalten." : r.mail_error,
-    mailSentAt: r.mail_sent_at, mailRecipients: r.mail_recipients, createdBy: r.created_by, createdAt: r.created_at,
+    mailSentAt: r.mail_sent_at, mailRecipients: r.mail_recipients, carrier: r.carrier, gelReleased: r.gel_released, gelReleaseError: r.gel_release_error,
+    writebackError: r.erp_writeback_error, createdBy: r.created_by, createdAt: r.created_at,
   };
 }
 
@@ -432,7 +600,7 @@ export interface SendxOverview {
   settings: SendxSettings;
   erp: { provider: string | null; status: string | null; lastError: string | null };
   /** What still blocks a label or a mail, in plain words. */
-  missing: { label: string[]; mail: string[] };
+  missing: { label: string[]; gel: string[]; mail: string[] };
   recent: ShipmentInfo[];
 }
 
@@ -442,6 +610,15 @@ function labelBlockers(s: SendxSettings, erpProvider: string | null): string[] {
   if (!s.shippingProfileId) out.push("Versandprofil fehlt (Einstellungen → SendX).");
   if (!s.providerCode) out.push("Versanddienstleister fehlt (Einstellungen → SendX).");
   if (!s.packageTypeId) out.push("Pakettyp fehlt (Einstellungen → SendX).");
+  if (!s.labelsEnabled) out.push("Echte Labels sind noch ausgeschaltet (Einstellungen → SendX, nur der Inhaber).");
+  return out;
+}
+
+function gelBlockers(s: SendxSettings, erpProvider: string | null): string[] {
+  const out: string[] = [];
+  if (erpProvider !== "plentymarkets") out.push("plentymarkets ist nicht als Warenwirtschaft verbunden.");
+  if (!s.gelAccess) out.push("GEL-Zugang fehlt (API-Key, Depot- und Kundennummer; Einstellungen → SendX).");
+  if (!senderComplete(s.gelSender)) out.push("Absender für das GEL-Label fehlt (Name, Straße, PLZ, Ort, Land).");
   if (!s.labelsEnabled) out.push("Echte Labels sind noch ausgeschaltet (Einstellungen → SendX, nur der Inhaber).");
   return out;
 }
@@ -463,7 +640,7 @@ export async function sendxOverview(ctx: AppContext, actor: Actor): Promise<Send
   return {
     settings,
     erp: { provider: erp?.provider ?? null, status: erp?.status ?? null, lastError: erp?.last_error ?? null },
-    missing: { label: labelBlockers(settings, erp?.provider ?? null), mail: mailBlockers(settings) },
+    missing: { label: labelBlockers(settings, erp?.provider ?? null), gel: gelBlockers(settings, erp?.provider ?? null), mail: mailBlockers(settings) },
     recent: await listSendxShipments(ctx, actor, { limit: 10 }),
   };
 }
@@ -523,6 +700,8 @@ export interface CreateLabelInput {
   weightKg: string | number;
   /** Required when this order already has a label from SendX. */
   again?: boolean;
+  /** DHL through plentymarkets (default) or GEL Express direct. */
+  carrier?: SendxCarrier;
 }
 
 /**
@@ -532,12 +711,15 @@ export interface CreateLabelInput {
  */
 export async function createSendxLabel(ctx: AppContext, actor: Actor, input: CreateLabelInput): Promise<ShipmentInfo> {
   humanOnly(actor);
-  const settings = settingsView(await loadSettings(ctx.db, actor.workspaceId));
+  const settingsRow = await loadSettings(ctx.db, actor.workspaceId);
+  const settings = settingsView(settingsRow);
+  const carrier: SendxCarrier = input.carrier ?? settings.defaultCarrier;
+  if (carrier !== "plenty" && carrier !== "gel") throw new ServiceError(400, "INVALID", "Unbekannter Versandweg.");
   const erp = await loadErpConnection(ctx.db, actor.workspaceId);
-  const blockers = labelBlockers(settings, erp?.provider ?? null);
+  const blockers = carrier === "gel" ? gelBlockers(settings, erp?.provider ?? null) : labelBlockers(settings, erp?.provider ?? null);
   if (blockers.length) throw new ServiceError(409, "NOT_READY", blockers.join(" "));
-  const weightG = parseKg(input.weightKg);
-  if (weightG === null) throw new ServiceError(400, "INVALID_WEIGHT", "Bitte das Paketgewicht in kg angeben (mehr als 0, höchstens 31,5 kg).");
+  const weightG = parseKg(input.weightKg, carrier === "gel" ? MAX_GEL_WEIGHT_G : undefined);
+  if (weightG === null) throw new ServiceError(400, "INVALID_WEIGHT", carrier === "gel" ? "Bitte das Gewicht in kg angeben (mehr als 0)." : "Bitte das Paketgewicht in kg angeben (mehr als 0, höchstens 31,5 kg).");
   const ext = input.externalOrderId.trim();
   if (!validExternalOrderId(ext) || !/^\d{1,12}$/.test(input.erpOrderId)) throw new ServiceError(400, "INVALID", "Ungültige Auftragsangabe.");
 
@@ -551,6 +733,27 @@ export async function createSendxLabel(ctx: AppContext, actor: Actor, input: Cre
   }
   if (!order || order.externalOrderId !== ext) throw new ServiceError(409, "ORDER_CHANGED", "Der Auftrag passt nicht mehr zur Bestellnummer. Bitte neu suchen.");
   if (order.typeId !== 1) throw new ServiceError(409, "NOT_SALES_ORDER", "Das ist kein Verkaufsauftrag (z. B. eine Retoure oder Gutschrift). Labels nur für Aufträge.");
+
+  // GEL: the request is built and checked before anything is reserved (address, country).
+  let gelRequest: GelShipment | null = null;
+  let gel: GelClient | null = null;
+  if (carrier === "gel") {
+    gel = await gelFor(ctx, ctx.db, settingsRow);
+    const a = order.address;
+    if (!a) throw new ServiceError(409, "NO_ADDRESS", "Im Auftrag steht keine Lieferadresse.");
+    gelRequest = {
+      sender: settings.gelSender as GelParty,
+      receiver: { name1: a.name1, name2: a.name2 ?? a.addressExtra, street: [a.street, a.houseNumber].filter(Boolean).join(" "), postalCode: a.postalCode, city: a.city, countryCode: a.countryCode, ...(a.name2 && a.addressExtra ? { info: a.addressExtra } : {}) },
+      reference: "", service: settings.gelService, ...(settings.gelExtraServices ? { extraServices: settings.gelExtraServices } : {}),
+      ...(settings.gelInsuranceValue ? { insuranceValue: settings.gelInsuranceValue } : {}),
+      weightG, ...(order.lines[0]?.title ? { description: order.lines[0].title } : {}),
+    };
+    try {
+      gelShipmentParams({ ...gelRequest, reference: "check" });
+    } catch (error) {
+      throw new ServiceError(409, "NOT_SUPPORTED", (error as Error).message);
+    }
+  }
 
   const facts: ShipmentFacts = {
     ...(order.address?.name1 ? { name: order.address.name1 } : {}),
@@ -570,14 +773,24 @@ export async function createSendxLabel(ctx: AppContext, actor: Actor, input: Cre
     const done = await one<{ package_number: string | null }>(tx, "SELECT package_number FROM sendx_shipments WHERE workspace_id = $1 AND erp_order_id = $2 AND state = 'done' ORDER BY created_at DESC LIMIT 1", [actor.workspaceId, input.erpOrderId]);
     if (done && !input.again) throw new ServiceError(409, "LABEL_EXISTS", `Zu diesem Auftrag gibt es schon das Label ${done.package_number ?? ""}. Ein weiteres nur, wenn es wirklich gebraucht wird.`.replace("  ", " "));
     const r = await tx.query<{ id: string }>(
-      `INSERT INTO sendx_shipments (workspace_id, external_order_id, erp_order_id, state, step, again, shipping_profile_id, provider_code, package_type_id, weight_g, facts, created_by)
-       VALUES ($1, $2, $3, 'reserved', 'reserved', $4, $5, $6, $7, $8, $9, $10) RETURNING id`,
-      [actor.workspaceId, ext, input.erpOrderId, !!input.again, settings.shippingProfileId, settings.providerCode, settings.packageTypeId, weightG, JSON.stringify(facts), actor.userId],
+      `INSERT INTO sendx_shipments (workspace_id, external_order_id, erp_order_id, state, step, again, shipping_profile_id, provider_code, package_type_id, weight_g, facts, created_by, carrier)
+       VALUES ($1, $2, $3, 'reserved', 'reserved', $4, $5, $6, $7, $8, $9, $10, $11) RETURNING id`,
+      [actor.workspaceId, ext, input.erpOrderId, !!input.again, carrier === "gel" ? settings.gelProfileId : settings.shippingProfileId, carrier === "gel" ? null : settings.providerCode, settings.packageTypeId, weightG, JSON.stringify(facts), actor.userId, carrier],
     );
-    await audit(tx, actor, "sendx.label_started", "sendx_shipment", r.rows[0]!.id, { erpOrderId: input.erpOrderId, externalOrderId: ext, again: !!input.again });
-    return r.rows[0]!.id;
+    const newId = r.rows[0]!.id;
+    if (gelRequest) {
+      // Unique per run: it identifies the shipment at GEL for the reconcile.
+      gelRequest.reference = `SendX ${ext} ${newId.slice(0, 8)}`;
+      await tx.query("UPDATE sendx_shipments SET gel_request = $3 WHERE workspace_id = $1 AND id = $2", [actor.workspaceId, newId, JSON.stringify(gelRequest)]);
+    }
+    await audit(tx, actor, "sendx.label_started", "sendx_shipment", newId, { erpOrderId: input.erpOrderId, externalOrderId: ext, again: !!input.again, carrier });
+    return newId;
   });
 
+  if (carrier === "gel") {
+    await runGelSteps(ctx, actor, api, gel!, id, { order, request: gelRequest!, profileId: settings.gelProfileId, packageTypeId: settings.packageTypeId, statusAfter: parseStatusId(settings.statusAfter)! });
+    return shipmentInfo(ctx, ctx.db, actor.workspaceId, id);
+  }
   await runSteps(ctx, actor, api, id, { order, profileId: settings.shippingProfileId!, providerCode: settings.providerCode!, packageTypeId: settings.packageTypeId!, weightG, statusAfter: parseStatusId(settings.statusAfter)! });
   return shipmentInfo(ctx, ctx.db, actor.workspaceId, id);
 }
@@ -700,6 +913,160 @@ async function fetchLabelAndFinish(ctx: AppContext, actor: Person, api: ErpShipp
   }
 }
 
+// ---------------------------------------------------------------------------
+// GEL Express steps
+
+interface GelStepInput {
+  order: ShippingOrderFacts;
+  request: GelShipment;
+  profileId: string | null;
+  packageTypeId: string | null;
+  statusAfter: number;
+}
+
+function gelDetail(error: unknown, what: string): string {
+  if (error instanceof GelRefusal) return `${what}: ${error.message}`;
+  if (error instanceof HttpError && error.uncertain) return `Keine klare Antwort von GEL Express bei „${what}“ (${error.message}). Vielleicht wurde die Sendung trotzdem angelegt: bitte „Bei GEL prüfen“ klicken, nicht neu starten.`;
+  return `${what}: ${(error as Error).message}`;
+}
+
+/**
+ * GEL Express direct: optional plenty shipping profile, then one "create" at GEL
+ * (number + label, status not yet set), then "abholbereit" at GEL, the number as a
+ * package in plenty and the order status. An unclear create is never repeated: the
+ * reconcile asks GEL with "modify" on the same reference.
+ */
+async function runGelSteps(ctx: AppContext, actor: Person, api: ErpShippingApi, gel: GelClient, id: string, input: GelStepInput): Promise<void> {
+  const ws = actor.workspaceId;
+  const orderId = input.order.orderId;
+  try {
+    if (input.profileId && input.order.shippingProfileId !== input.profileId) {
+      try {
+        await api.setShippingProfile(orderId, input.profileId);
+      } catch (error) {
+        throw new StepError("profile", error, "Versandprofil setzen");
+      }
+    }
+    await setState(ctx, ws, id, { state: "profile_set", step: "gel_create" });
+    let result;
+    try {
+      result = await gel.create(input.request);
+    } catch (error) {
+      throw new StepError("gel_create", error, "Sendung bei GEL anlegen");
+    }
+    await finishGel(ctx, actor, api, gel, id, orderId, result, input);
+  } catch (error) {
+    const e = error instanceof StepError ? error : new StepError("unknown", error, "SendX");
+    const cause = e.failure;
+    const uncertain = cause instanceof HttpError && cause.uncertain;
+    const detail = e.step === "gel_create"
+      ? gelDetail(cause, e.what)
+      : uncertain ? `Keine klare Antwort von plentymarkets bei „${e.what}“ (${(cause as Error).message}). Bitte „Bei GEL prüfen“ klicken, nicht neu starten.` : erpError(cause, e.what);
+    if (e.step === "profile" && cause instanceof HttpError && cause.status === 403) {
+      await ctx.db.query("UPDATE sendx_settings SET rights_state = 'missing', rights_detail = $2 WHERE workspace_id = $1", [ws, detail]);
+    }
+    const next = uncertain ? "uncertain" : "failed";
+    await setState(ctx, ws, id, { state: next, step: e.step, error_detail: detail });
+    await audit(ctx.db, actor, `sendx.label_${next}`, "sendx_shipment", id, { erpOrderId: orderId, carrier: "gel", step: e.step, status: cause instanceof HttpError ? cause.status : null });
+  }
+}
+
+/** Label stored first; release at GEL, plenty package and status after it, each failure noted on its own. */
+async function finishGel(
+  ctx: AppContext, actor: Person, api: ErpShippingApi, gel: GelClient, id: string, orderId: string,
+  result: { snr: string; labelPdf?: Buffer }, input: { request: GelShipment; packageTypeId: string | null; statusAfter: number },
+): Promise<void> {
+  const ws = actor.workspaceId;
+  await setState(ctx, ws, id, { state: "done", step: "label", package_number: result.snr, label_pdf: result.labelPdf, error_detail: null });
+  await audit(ctx.db, actor, "sendx.label_created", "sendx_shipment", id, { erpOrderId: orderId, carrier: "gel", packageNumber: result.snr });
+  await releaseAtGel(ctx, actor, gel, id, result.snr);
+
+  // The GEL number into plenty as a package (tracking in the order), once.
+  let writeback: string | null = null;
+  if (!input.packageTypeId) {
+    writeback = "Sendungsnummer nicht in plenty eingetragen: Pakettyp fehlt (Einstellungen → SendX).";
+  } else {
+    try {
+      const known = (await api.packages(orderId, false)).some((p) => p.packageNumber === result.snr);
+      if (!known) await api.createPackage(orderId, { packageTypeId: input.packageTypeId, weightG: input.request.weightG, packageNumber: result.snr });
+    } catch (error) {
+      writeback = error instanceof HttpError && error.uncertain
+        ? `Sendungsnummer vielleicht nicht in plenty eingetragen (keine klare Antwort). Bitte im Auftrag unter Versand › Pakete nachsehen.`
+        : erpError(error, "Sendungsnummer als Paket in plenty eintragen");
+    }
+  }
+  await setState(ctx, ws, id, { erp_writeback_error: writeback });
+  try {
+    await api.setStatus(orderId, input.statusAfter);
+    await setState(ctx, ws, id, { status_set: true, status_error: null });
+  } catch (error) {
+    const unclear = error instanceof HttpError && error.uncertain;
+    await setState(ctx, ws, id, { status_set: false, status_error: unclear ? `Status ${input.statusAfter} vielleicht nicht gesetzt (keine klare Antwort). Bitte in plenty prüfen.` : erpError(error, `Status ${input.statusAfter} setzen`) });
+  }
+}
+
+/** Status "abholbereit" at GEL. Repeating it changes nothing, so a failure can simply be retried. */
+async function releaseAtGel(ctx: AppContext, actor: Person, gel: GelClient, id: string, snr: string): Promise<void> {
+  try {
+    await gel.release(snr);
+    await setState(ctx, actor.workspaceId, id, { gel_released: true, gel_release_error: null });
+    await audit(ctx.db, actor, "sendx.gel_released", "sendx_shipment", id, { packageNumber: snr });
+  } catch (error) {
+    await setState(ctx, actor.workspaceId, id, { gel_released: false, gel_release_error: `Bei GEL noch nicht „abholbereit“: ${(error as Error).message}` });
+  }
+}
+
+/**
+ * "Bei GEL prüfen". Unclear create: the same request as "modify" on the same
+ * reference: GEL answers number + label when the shipment exists (then it finishes
+ * like a normal run), "nicht gefunden" when not (released after the wait or when a
+ * person looked in GELISA). A done shipment not yet "abholbereit" retries the release.
+ */
+async function reconcileGel(ctx: AppContext, actor: Person, row: ShipmentRow, input: { notRegistered?: boolean }): Promise<ShipmentInfo> {
+  const ws = actor.workspaceId;
+  const settingsRow = await loadSettings(ctx.db, ws);
+  const settings = settingsView(settingsRow);
+  const gel = await gelFor(ctx, ctx.db, settingsRow);
+  if (row.state === "done") {
+    if (row.gel_released || !row.package_number) throw new ServiceError(409, "NOTHING_TO_CHECK", "Diese Sendung ist nicht offen.");
+    await releaseAtGel(ctx, actor, gel, row.id, row.package_number);
+    return shipmentInfo(ctx, ctx.db, ws, row.id);
+  }
+  if (row.state !== "uncertain") throw new ServiceError(409, "NOTHING_TO_CHECK", "Diese Sendung ist nicht offen.");
+  const api = await shippingApi(ctx, ws);
+  let result: { snr: string; labelPdf?: Buffer } | null = null;
+  let notFound = false;
+  let problem: string | null = null;
+  if (row.gel_request) {
+    try {
+      result = await gel.modify(row.gel_request);
+    } catch (error) {
+      notFound = error instanceof GelRefusal && error.hints.some((h) => /nicht gefunden/i.test(h));
+      if (!notFound) problem = gelDetail(error, "Bei GEL nachfragen");
+    }
+  } else {
+    notFound = true;
+  }
+  if (result) {
+    if (!(await setState(ctx, ws, row.id, { state: "registered", step: "gel_create" }, ["uncertain"]))) throw new ServiceError(409, "CHANGED", "Die Sendung wurde gerade schon geprüft. Bitte neu laden.");
+    await finishGel(ctx, actor, api, gel, row.id, row.erp_order_id, result, { request: row.gel_request!, packageTypeId: settings.packageTypeId, statusAfter: parseStatusId(settings.statusAfter) ?? 5.3 });
+    await audit(ctx.db, actor, "sendx.reconciled", "sendx_shipment", row.id, { carrier: "gel", found: true });
+    return shipmentInfo(ctx, ctx.db, ws, row.id);
+  }
+  const waited = ctx.now().getTime() - new Date(row.updated_at).getTime() >= REGISTER_SETTLE_MS;
+  if (problem && !input.notRegistered) {
+    await setState(ctx, ws, row.id, { error_detail: `${problem} Bitte in GELISA nachsehen und dann „In GELISA geprüft: nicht angelegt“ wählen.` }, ["uncertain"]);
+    await ctx.db.query("UPDATE sendx_shipments SET updated_at = $3 WHERE workspace_id = $1 AND id = $2 AND state = 'uncertain'", [ws, row.id, row.updated_at]);
+  } else if (!waited && !input.notRegistered) {
+    await setState(ctx, ws, row.id, { error_detail: "Laut GEL Express (noch) keine Sendung mit dieser Referenz. In ein paar Minuten noch einmal prüfen, oder in GELISA nachsehen und „nicht angelegt“ bestätigen." }, ["uncertain"]);
+    await ctx.db.query("UPDATE sendx_shipments SET updated_at = $3 WHERE workspace_id = $1 AND id = $2 AND state = 'uncertain'", [ws, row.id, row.updated_at]);
+  } else {
+    await setState(ctx, ws, row.id, { state: input.notRegistered ? "dismissed" : "failed", error_detail: `Bei GEL Express nicht angelegt (${input.notRegistered ? "von einer Person in GELISA geprüft" : "nach Wartezeit geprüft"}). „Label erstellen“ kann neu gestartet werden.` }, ["uncertain"]);
+  }
+  await audit(ctx.db, actor, "sendx.reconciled", "sendx_shipment", row.id, { carrier: "gel", found: false, notFound, byPerson: !!input.notRegistered });
+  return shipmentInfo(ctx, ctx.db, ws, row.id);
+}
+
 /**
  * "In plenty prüfen": an unclear run, or a registered one without label, is
  * reconciled from the ERP. Registered there → fetch the label and finish. Not
@@ -713,6 +1080,7 @@ export async function reconcileSendxShipment(ctx: AppContext, actor: Actor, id: 
   await markStaleRuns(ctx.db, ctx, actor.workspaceId);
   const row = await one<ShipmentRow>(ctx.db, "SELECT * FROM sendx_shipments WHERE workspace_id = $1 AND id = $2", [actor.workspaceId, id]);
   if (!row) throw new ServiceError(404, "NOT_FOUND", "Sendung nicht gefunden.");
+  if (row.carrier === "gel") return reconcileGel(ctx, actor, row, input);
   if (!["uncertain", "registered"].includes(row.state)) throw new ServiceError(409, "NOTHING_TO_CHECK", "Diese Sendung ist nicht offen.");
   const settings = settingsView(await loadSettings(ctx.db, actor.workspaceId));
   const api = await shippingApi(ctx, actor.workspaceId);
@@ -751,9 +1119,9 @@ export async function reconcileSendxShipment(ctx: AppContext, actor: Actor, id: 
 export async function sendxLabelPdf(ctx: AppContext, actor: Actor, id: string): Promise<{ name: string; data: Buffer }> {
   requireRole(actor, ["owner", "agent", "viewer"]);
   if (!UUID.test(id)) throw new ServiceError(404, "NOT_FOUND", "Label nicht gefunden.");
-  const row = await one<{ package_number: string | null; label_pdf: Buffer | null }>(ctx.db, "SELECT package_number, label_pdf FROM sendx_shipments WHERE workspace_id = $1 AND id = $2", [actor.workspaceId, id]);
+  const row = await one<{ package_number: string | null; label_pdf: Buffer | null; carrier: SendxCarrier }>(ctx.db, "SELECT package_number, label_pdf, carrier FROM sendx_shipments WHERE workspace_id = $1 AND id = $2", [actor.workspaceId, id]);
   if (!row?.label_pdf || !row.package_number) throw new ServiceError(404, "NOT_FOUND", "Label nicht gefunden.");
-  return { name: labelFileName(row.package_number), data: row.label_pdf };
+  return { name: labelFileName(row.package_number, row.carrier), data: row.label_pdf };
 }
 
 // ---------------------------------------------------------------------------
@@ -780,6 +1148,7 @@ function mailValues(row: ShipmentRow, settings: SendxSettings) {
     gewicht: formatKg(row.weight_g),
     artikel: f.articles ?? "–",
     absender: settings.fromName ?? "",
+    dienstleister: carrierName(row.carrier),
   };
 }
 
@@ -811,7 +1180,7 @@ export async function previewSendxMail(ctx: AppContext, actor: Actor, id: string
     to: sentBefore ? row.mail_recipients ?? [] : settings.recipients,
     subject: sentBefore ? row.mail_subject! : fillTemplate(settings.subjectTemplate, values, { singleLine: true }),
     text: sentBefore && row.mail_text ? row.mail_text : fillTemplate(settings.bodyTemplate, values),
-    attachment: row.label_pdf && row.package_number ? { name: labelFileName(row.package_number), size: row.label_pdf.length } : null,
+    attachment: row.label_pdf && row.package_number ? { name: labelFileName(row.package_number, row.carrier), size: row.label_pdf.length } : null,
     blockers,
     state: row.mail_state,
   };
@@ -856,19 +1225,19 @@ export async function sendSendxMail(ctx: AppContext, actor: Actor, id: string, i
     throw new ServiceError(409, "MAIL_UNCLEAR", "Der Versand läuft gerade oder ist unklar. Bitte erst „Versand prüfen“.");
   }
   await audit(ctx.db, actor, "sendx.mail_started", "sendx_shipment", id, { recipients: settings.recipients, attempt: reserved.mail_attempt });
-  return deliver(ctx, actor, client, { id, attempt: reserved.mail_attempt, from, to: settings.recipients, subject, text, packageNumber: row.package_number, pdf: row.label_pdf });
+  return deliver(ctx, actor, client, { id, attempt: reserved.mail_attempt, from, to: settings.recipients, subject, text, packageNumber: row.package_number, pdf: row.label_pdf, carrier: row.carrier });
 }
 
 async function deliver(
   ctx: AppContext,
   actor: Person,
   client: ResendClient,
-  m: { id: string; attempt: number; from: string; to: string[]; subject: string; text: string; packageNumber: string; pdf: Buffer },
+  m: { id: string; attempt: number; from: string; to: string[]; subject: string; text: string; packageNumber: string; pdf: Buffer; carrier: SendxCarrier },
 ): Promise<SendMailResult> {
   let result: SendMailResult;
   let messageId: string | null = null;
   try {
-    messageId = (await client.send({ from: m.from, to: m.to, subject: m.subject, text: m.text, attachments: [{ filename: labelFileName(m.packageNumber), content: m.pdf }] }, `sendx-${m.id}-${m.attempt}`)).id;
+    messageId = (await client.send({ from: m.from, to: m.to, subject: m.subject, text: m.text, attachments: [{ filename: labelFileName(m.packageNumber, m.carrier), content: m.pdf }] }, `sendx-${m.id}-${m.attempt}`)).id;
     result = { state: "sent" };
   } catch (error) {
     const unclear = error instanceof HttpError && error.uncertain;
@@ -909,7 +1278,7 @@ export async function reconcileSendxMail(ctx: AppContext, actor: Actor, id: stri
       [actor.workspaceId, id, new Date(ctx.now().getTime() - MAIL_STALE_MS), ctx.now()],
     );
     if (!claimed) throw new ServiceError(409, "MAIL_UNCLEAR", "Der Versand wird gerade schon geprüft.");
-    return deliver(ctx, actor, client, { id, attempt: row.mail_attempt, from: row.mail_from, to: row.mail_recipients, subject: row.mail_subject, text: row.mail_text, packageNumber: row.package_number, pdf: row.label_pdf });
+    return deliver(ctx, actor, client, { id, attempt: row.mail_attempt, from: row.mail_from, to: row.mail_recipients, subject: row.mail_subject, text: row.mail_text, packageNumber: row.package_number, pdf: row.label_pdf, carrier: row.carrier });
   }
   const state = input.action === "was_sent" ? "sent" : "failed";
   // Only while still open: a check running right now wins, its result is not overwritten.

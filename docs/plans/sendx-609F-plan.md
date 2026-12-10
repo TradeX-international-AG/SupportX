@@ -209,3 +209,11 @@ dürfen nichts davon auslösen.
   Sendungsnummer läuft vor der Reservierung, nicht in derselben Anweisung.
 - Gates: `npm run typecheck` grün, `npm test` grün (volle Suite vor Runde 2, danach SendX- und
   plenty-Tests erneut). Alles nur gegen Test-Doubles.
+
+## GEL Express direkt (10.12.2026, 0.37.0)
+
+Lars 08.12.: „bitte sendx mit gel express verbinden. ich will das per api anbinden“. Doku: GEL Daten
+Import API 3.3 (von Sperrgut/GEL). Umsetzung siehe docs/CONNECTORS.md „SendX: GEL Express direct“.
+Wahl je Label (DHL über plenty oder GEL), Vorauswahl in der GEL-Karte. Nur gegen Test-Double
+getestet; der erste echte GEL-Auftrag läuft erst auf Lars' Wort. Offen von Lars: Depot- und
+Kundennummer, Abholadresse (Absender), Leistung, ob Versicherungswert gesetzt werden soll.

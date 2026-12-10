@@ -847,7 +847,7 @@ export class PlentyOrderProvider implements OrderProvider {
       },
       createPackage: async (orderId, input) => {
         if (!/^\d{1,9}$/.test(input.packageTypeId)) throw new Error("Ungültige Pakettyp-ID.");
-        const body = await this.#write("POST", `orders/${encodeURIComponent(orderId)}/shipping/packages`, { packageId: Number(input.packageTypeId), weight: Math.round(input.weightG) });
+        const body = await this.#write("POST", `orders/${encodeURIComponent(orderId)}/shipping/packages`, { packageId: Number(input.packageTypeId), weight: Math.round(input.weightG), ...(input.packageNumber ? { packageNumber: input.packageNumber } : {}) });
         const pkg = mapShippingPackage(body && typeof body === "object" ? (body as Json) : {});
         if (!pkg.id) throw new HttpError("plentymarkets hat das Paket ohne ID zurückgegeben.", 0, false, true);
         return pkg;
