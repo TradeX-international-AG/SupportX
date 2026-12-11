@@ -56,6 +56,8 @@ journalctl -u supportx-update.service -n 50   # Protokoll der Updates
 
 Liegt die Installation nicht unter `/opt/supportx`, die Pfade in `supportx-update.service` anpassen.
 
+**Zweite Instanz hinter einem vorhandenen Caddy (z. B. neben Marketing Machine):** `sh deploy/install-behind-proxy.sh <instanz> <domain> <caddy-container> <caddyfile>` (als root auf dem Server) legt `/opt/supportx-<instanz>` mit neuer `.env` an, startet Datenbank, Server und Worker über `deploy/docker-compose.behind-proxy.yml` (kein eigener Caddy, keine Ports am Host; der Server hängt im Docker-Netz des Caddy unter `<instanz>-app`), richtet den Update-Timer `supportx-<instanz>-update` ein und hängt einen Block `<domain> { reverse_proxy <instanz>-app:3000 }` an die Caddyfile. Lehnt Caddy die neue Datei ab, stellt das Skript die alte wieder her. Vorher muss der DNS-Eintrag der Domain auf den Server zeigen.
+
 **Testinstanz neben live (optional):** `sh deploy/test-instance.sh start` (auf dem Server, aus einem Klon mit diesem Skript) legt unter `/opt/supportx-test` einen zweiten Stand an (Standard: Zweig `main`, sonst `SUPPORTX_TEST_BRANCH`), mit einer Kopie der Live-Datenbank, derselben `.env` und demselben Theme. Live wird dabei nur gelesen. Die Testinstanz hat keinen Worker (kein Postfach-Abruf, kein Versand, keine Automatik), `SEND_MODE=drafts_only` und lauscht nur auf `127.0.0.1:3100`; geöffnet wird sie über einen SSH-Tunnel (`ssh -L 3100:127.0.0.1:3100 root@<server>`, dann `http://localhost:3100`). Knöpfe, die bei Amazon oder weclapp etwas auslösen, nutzen die kopierten Zugänge und wirken dort echt. `neu-kopie` holt die Live-Datenbank erneut, `stop` hält an, `entfernen` löscht Testinstanz und Testdatenbank.
 
 ## 3. Verkäuferkonten
