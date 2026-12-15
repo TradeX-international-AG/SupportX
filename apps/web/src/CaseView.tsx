@@ -15,7 +15,7 @@ import { parsePercent, percentLabel, percentOfTotal } from "../../../packages/co
 import { ParcelTrackingCard } from "./DhlTracking.tsx";
 import { ReturnLabelCard } from "./DhlReturns.tsx";
 import { MarketplaceOrderCard } from "./MarketplaceOrder.tsx";
-import { AmazonOfferCard, LISTING_STATE, listingActionText, type ListingAction } from "./AmazonOffer.tsx";
+import { AmazonOfferCard, LISTING_STATE, listingActionText, type CaseAmazonAccount, type ListingAction } from "./AmazonOffer.tsx";
 import { AmazonRefundCard, type MarketplaceRefund } from "./AmazonRefund.tsx";
 import { CreditNoteCard, type CaseCreditNote } from "./CreditNote.tsx";
 import { OrderCancelCard, type CaseOrderCancel } from "./OrderCancel.tsx";
@@ -89,7 +89,7 @@ interface CaseData {
   /** Amazon offers closed (or tried) from this case. */
   listingActions?: ListingAction[];
   /** Set when the workspace has an Amazon SP-API access: the marketplaces it may change. */
-  amazonListings?: { marketplaceIds: string[]; refundsEnabled?: boolean } | null;
+  amazonListings?: { marketplaceIds: string[]; refundsEnabled?: boolean; accounts?: CaseAmazonAccount[] } | null;
   /** Refunds triggered at a marketplace from this case. */
   marketplaceRefunds?: MarketplaceRefund[];
   /** Credit note drafts in weclapp requested from this case, and whether the owner switched them on. */
@@ -459,7 +459,7 @@ export function CaseView({ workspaceId, caseId, role, onChanged, onOpenCase }: {
               key={caseId}
               base={base}
               caseId={caseId}
-              marketplaceIds={data.amazonListings.marketplaceIds}
+              accounts={data.amazonListings.accounts ?? []}
               skus={[...new Set((data.orderLink?.status === "unique" ? data.orderLink.snapshot?.lines ?? [] : []).map((l) => l.articleNumber).filter((x): x is string => !!x))]}
               actions={data.listingActions ?? []}
               canEdit={canEdit}
@@ -474,6 +474,7 @@ export function CaseView({ workspaceId, caseId, role, onChanged, onOpenCase }: {
               orderIds={amazonOrderIds(data)}
               suggestedCents={data.refundList?.item?.amount?.cents ?? null}
               refunds={data.marketplaceRefunds ?? []}
+              severalAccounts={(data.amazonListings.accounts?.length ?? 0) > 1}
               canEdit={canEdit}
               onDone={() => { void load(); onChanged(); }}
             />

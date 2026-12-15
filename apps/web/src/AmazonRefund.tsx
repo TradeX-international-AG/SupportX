@@ -9,9 +9,11 @@ export interface MarketplaceRefund {
   lines: Array<{ orderItemId: string; title?: string; principalCents: number; shippingCents: number }>;
   state: "pending" | "submitted" | "accepted" | "rejected" | "uncertain" | "failed" | "dismissed";
   feed_id: string | null; result_messages: string[]; error: string | null; created_at: string; checked_at: string | null; requested_by: string;
+  account_name?: string | null;
 }
 
 interface OrderView {
+  account: { id: string; name: string };
   order: { orderId: string; status: string; marketplaceId: string; currency: string };
   blocker: string | null;
   openRefund: { id: string; state: string } | null;
@@ -44,8 +46,10 @@ export function refundText(r: MarketplaceRefund): string {
  * total in a dialog. Amazon then refunds the buyer. Nothing is sent without the
  * dialog; the result is fetched from Amazon and stays with the case.
  */
-export function AmazonRefundCard({ base, caseId, orderIds, suggestedCents, refunds, canEdit, onDone }: {
+export function AmazonRefundCard({ base, caseId, orderIds, suggestedCents, refunds, canEdit, onDone, severalAccounts = false }: {
   base: string; caseId: string; orderIds: string[]; suggestedCents: number | null; refunds: MarketplaceRefund[]; canEdit: boolean; onDone: () => void;
+  /** Several Amazon accounts connected: SupportX finds the one that has the order and names it. */
+  severalAccounts?: boolean;
 }) {
   const [orderId, setOrderId] = useState(orderIds[0] ?? "");
   const [view, setView] = useState<OrderView | null>(null);
@@ -90,7 +94,7 @@ export function AmazonRefundCard({ base, caseId, orderIds, suggestedCents, refun
 
   const send = () => { dialog.current?.close(); void run(async () => {
     const r = await api<{ state: string; error?: string }>("POST", `${base}/cases/${caseId}/amazon-refund`, {
-      orderId: view!.order.orderId, reason, confirm: true, expectedTotalCents: total,
+      orderId: view!.order.orderId, accountId: view!.account.id, reason, confirm: true, expectedTotalCents: total,
       lines: parsed.filter((x) => x.p + x.s > 0).map((x) => ({ orderItemId: x.item.orderItemId, principal: x.a.principal || undefined, shipping: x.a.shipping || undefined })),
     });
     if (r.state === "submitted") setNotice({ tone: "ok", text: "An Amazon übergeben. Amazon verarbeitet Erstattungen meist innerhalb weniger Minuten; dann unten „Ergebnis abrufen“." });
@@ -130,6 +134,7 @@ export function AmazonRefundCard({ base, caseId, orderIds, suggestedCents, refun
       {view && (
         <div className="stack">
           <div className="facts">
+            {severalAccounts && <div className="kv"><span>Amazon-Konto</span><span>{view.account.name}</span></div>}
             <div className="kv"><span>Bestellung</span><span>{view.order.orderId} · {amazonMarketplaceLabel(view.order.marketplaceId)}</span></div>
             <div className="kv"><span>Status bei Amazon</span><span>{STATUS_LABEL[view.order.status] ?? view.order.status}{view.fba ? " · Versand durch Amazon (FBA)" : ""}</span></div>
           </div>
@@ -183,7 +188,7 @@ export function AmazonRefundCard({ base, caseId, orderIds, suggestedCents, refun
         <h3 id={`refund-confirm-${caseId}`}>{view ? `${formatCents(total, view.order.currency)} bei Amazon erstatten?` : "Erstatten?"}</h3>
         {view && (
           <>
-            <p className="small">Bestellung {view.order.orderId} · Grund: {reasonLabel(reason)}</p>
+            <p className="small">{severalAccounts ? `Konto ${view.account.name} · ` : ""}Bestellung {view.order.orderId} · Grund: {reasonLabel(reason)}</p>
             <ul className="small">
               {parsed.filter((x) => x.p + x.s > 0).map((x) => <li key={x.item.orderItemId}>{x.item.title ?? x.item.sku}: {formatCents(x.p, view.order.currency)}{x.s ? ` + ${formatCents(x.s, view.order.currency)} Versand` : ""}</li>)}
             </ul>
@@ -211,7 +216,7 @@ export function AmazonRefundCard({ base, caseId, orderIds, suggestedCents, refun
             {refunds.map((r) => (
               <li key={r.id}>
                 <span className="muted small">{fmtDate(r.created_at)}</span> {formatCents(r.total_cents, r.currency)} · {r.order_id} <span className={`pill ${REFUND_STATE[r.state].tone}`}>{REFUND_STATE[r.state].label}</span>
-                <div className="muted small">{reasonLabel(r.reason)} · von {r.requested_by}{r.feed_id ? ` · Amazon-Vorgang ${r.feed_id}` : ""}{r.error ? ` · ${r.error}` : ""}</div>
+                <div className="muted small">{severalAccounts && r.account_name ? `${r.account_name} · ` : ""}{reasonLabel(r.reason)} · von {r.requested_by}{r.feed_id ? ` · Amazon-Vorgang ${r.feed_id}` : ""}{r.error ? ` · ${r.error}` : ""}</div>
                 {canEdit && r.state === "submitted" && <button className="small" disabled={busy} onClick={() => void check(r)}>Ergebnis abrufen</button>}
                 {canEdit && r.state === "uncertain" && <button className="small" disabled={busy} onClick={() => { setSettle(r); settleDialog.current?.showModal(); }}>In Seller Central geprüft …</button>}
               </li>

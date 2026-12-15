@@ -57,7 +57,7 @@ import {
 import { attachReturnLabel, caseReturnLabels, checkDhlReturnConnection, createReturnLabel, deleteDhlReturnConnection, getDhlReturnSettings, previewReturnLabel, saveDhlReturnConnection } from "../../packages/services/dhl-returns.ts";
 import { createPhoneToken, deletePhoneConnection, getPhoneSettings, handlePhoneWebhook, phoneInvoiceRequest, phoneOrderStatus, savePhoneSettings, workspaceForToolToken } from "../../packages/services/phone.ts";
 import { AMAZON_CALLBACK_PATH, AMAZON_LOGIN_PATH, completeAmazonConsent, continueAmazonConsent, startAmazonConsent } from "../../packages/services/amazon-oauth.ts";
-import { checkAmazonListingConnection, closeAmazonOffer, deleteAmazonListingConnection, getAmazonListingSettings, lookupAmazonListing, saveAmazonListingConnection, setAmazonRefundsEnabled } from "../../packages/services/amazon-listings.ts";
+import { checkAmazonListingConnection, closeAmazonOffer, deleteAmazonListingConnection, getAmazonListingSettings, lookupAmazonListing, renameAmazonAccount, saveAmazonListingConnection, setAmazonRefundsEnabled } from "../../packages/services/amazon-listings.ts";
 import { createCreditNote, lookupCreditNote, setCreditNotesEnabled, settleUncertainCreditNote } from "../../packages/services/credit-notes.ts";
 import { cancelCaseOrder, lookupOrderCancel, settleUncertainOrderCancel } from "../../packages/services/order-cancel.ts";
 import { checkAmazonRefund, issueAmazonRefund, lookupAmazonRefundOrder, settleUncertainAmazonRefund } from "../../packages/services/amazon-refunds.ts";
@@ -343,7 +343,8 @@ export async function buildServer(ctx: AppContext, opts: { logger?: boolean; eba
   // Read the linked order again from weclapp (GET only), e.g. to see a return created later.
   app.post("/api/w/:ws/cases/:id/order-refresh", async (req) => refreshOrderLink(ctx, await actor(req), (req.params as { id: string }).id));
   // Amazon offer from the case: read first (changes nothing), then close only with the dialog's confirmation.
-  const listingTarget = { sku: z.string().min(1).max(200), marketplaceId: z.string().min(5).max(20) };
+  const amazonAccountId = z.string().uuid().optional();
+  const listingTarget = { sku: z.string().min(1).max(200), marketplaceId: z.string().min(5).max(20), accountId: amazonAccountId };
   app.post("/api/w/:ws/cases/:id/amazon-listing/lookup", async (req) => {
     const body = parse(z.object(listingTarget), req.body);
     return lookupAmazonListing(ctx, await actor(req), (req.params as { id: string }).id, body);
@@ -383,13 +384,13 @@ export async function buildServer(ctx: AppContext, opts: { logger?: boolean; eba
   // Amazon refund from the case: read the order first, send only with the dialog's confirmation and total.
   const amazonOrderId = z.string().min(19).max(19);
   app.post("/api/w/:ws/cases/:id/amazon-refund/lookup", async (req) => {
-    const body = parse(z.object({ orderId: amazonOrderId }), req.body);
+    const body = parse(z.object({ orderId: amazonOrderId, accountId: amazonAccountId }), req.body);
     return lookupAmazonRefundOrder(ctx, await actor(req), (req.params as { id: string }).id, body);
   });
   app.post("/api/w/:ws/cases/:id/amazon-refund", async (req) => {
     const body = parse(
       z.object({
-        orderId: amazonOrderId, reason: z.string().max(40), confirm: z.literal(true), expectedTotalCents: z.number().int().positive(),
+        orderId: amazonOrderId, accountId: amazonAccountId, reason: z.string().max(40), confirm: z.literal(true), expectedTotalCents: z.number().int().positive(),
         lines: z.array(z.object({ orderItemId: z.string().min(1).max(40), principal: z.string().max(20).optional(), shipping: z.string().max(20).optional() })).min(1).max(100),
       }),
       req.body,
@@ -584,11 +585,13 @@ export async function buildServer(ctx: AppContext, opts: { logger?: boolean; eba
     const body = parse(z.object({ name: z.string().max(120), platform: z.string(), orderScopeField: z.string(), orderScopeValue: z.string().max(200).default("") }), req.body);
     return { id: await createMerchantAccount(ctx, await actor(req), body) };
   });
-  // Amazon Selling Partner API access (owner). Secrets are never returned; identifiers only masked.
+  // Amazon Selling Partner API access (owner), one entry per seller account. Secrets are never returned; identifiers only masked.
   app.get("/api/w/:ws/amazon-listings", async (req) => getAmazonListingSettings(ctx, await actor(req)));
+  // Without accountId a further account is added; with it that account is changed.
   app.put("/api/w/:ws/amazon-listings", async (req) => {
     const body = parse(
       z.object({
+        accountId: z.string().uuid().optional(), label: z.string().max(100).optional(),
         region: z.enum(["eu", "na", "fe"]).optional(), marketplaceIds: z.array(z.string().max(20)).min(1).max(20).optional(),
         sellerId: z.string().max(40).optional(), clientId: z.string().max(200).optional(), clientSecret: z.string().max(500).optional(), refreshToken: z.string().max(2000).optional(),
         apiBaseUrl: z.string().max(300).optional(), tokenUrl: z.string().max(300).optional(),
@@ -598,18 +601,23 @@ export async function buildServer(ctx: AppContext, opts: { logger?: boolean; eba
     await saveAmazonListingConnection(ctx, await actor(req), body);
     return { ok: true };
   });
-  app.delete("/api/w/:ws/amazon-listings", async (req) => {
-    await deleteAmazonListingConnection(ctx, await actor(req));
+  const accountParam = (req: { params: unknown }) => (req.params as { accountId: string }).accountId;
+  app.delete("/api/w/:ws/amazon-listings/:accountId", async (req) => {
+    await deleteAmazonListingConnection(ctx, await actor(req), accountParam(req));
     return { ok: true };
   });
-  app.put("/api/w/:ws/amazon-listings/refunds", async (req) => {
-    await setAmazonRefundsEnabled(ctx, await actor(req), parse(z.object({ enabled: z.boolean() }), req.body).enabled);
+  app.put("/api/w/:ws/amazon-listings/:accountId/refunds", async (req) => {
+    await setAmazonRefundsEnabled(ctx, await actor(req), accountParam(req), parse(z.object({ enabled: z.boolean() }), req.body).enabled);
     return { ok: true };
   });
-  app.post("/api/w/:ws/amazon-listings/check", async (req) => checkAmazonListingConnection(ctx, await actor(req)));
+  app.put("/api/w/:ws/amazon-listings/:accountId/label", async (req) => {
+    await renameAmazonAccount(ctx, await actor(req), accountParam(req), parse(z.object({ label: z.string().max(100) }), req.body).label);
+    return { ok: true };
+  });
+  app.post("/api/w/:ws/amazon-listings/:accountId/check", async (req) => checkAmazonListingConnection(ctx, await actor(req), accountParam(req)));
   // "Bei Amazon anmelden" with the installation's own SP-API app (AMAZON_SP_* in .env).
   app.post("/api/w/:ws/amazon-listings/authorize", async (req) => {
-    const body = parse(z.object({ region: z.string().max(4), marketplaceIds: z.array(z.string().max(20)).min(1).max(20) }), req.body);
+    const body = parse(z.object({ region: z.string().max(4), marketplaceIds: z.array(z.string().max(20)).min(1).max(20), label: z.string().max(100).optional() }), req.body);
     return { url: await startAmazonConsent(ctx, await actor(req), body) };
   });
   // Amazon sends the browser to the app's login URI and later to its redirect URI. The

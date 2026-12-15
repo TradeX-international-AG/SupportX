@@ -45,7 +45,7 @@ Zwei Arten von Zugang:
   und „Product Listing“ anfragen, Anwendungsfälle beschreiben (Kundenservice,
   keine personenbezogenen Daten gespeichert außer zur Bearbeitung des Falls).
   Nach der Freigabe: Mit der App der Installation (`AMAZON_SP_*` in der
-  `.env`, seit 0.23.0) unter „Amazon-Angebote“ „Bei Amazon anmelden“ bzw.
+  `.env`, seit 0.23.0) unter „Amazon-Konten“ „Bei Amazon anmelden“ bzw.
   „Neu anmelden“; Selbst-Hoster mit eigener App tragen den neuen
   Refresh-Token unter „Ändern“ ein. Stand 24.11.2026: Entwicklerprofil der
   Tradex AG (gilt auch für ASEIO) hat die Rolle noch nicht.

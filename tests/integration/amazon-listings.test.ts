@@ -53,30 +53,31 @@ describe("Amazon-Angebot aus dem Fall deaktivieren", () => {
 
     const view = await getAmazonListingSettings(h.ctx, s.viewer);
     const text = JSON.stringify(view);
-    assert.equal(view.configured, true);
+    assert.equal(view.accounts.length, 1);
+    const account = view.accounts[0]!;
     for (const secret of [APP.clientSecret, APP.refreshToken, APP.clientId, APP.sellerId]) assert.ok(!text.includes(secret), "no stored credential in the settings view");
-    assert.ok(view.configured && !!view.clientIdHint && view.clientIdHint.startsWith("amzn1.") && view.clientIdHint.includes("…"));
+    assert.ok(!!account.clientIdHint && account.clientIdHint.startsWith("amzn1.") && account.clientIdHint.includes("…"));
     const stored = await one<{ ciphertext: Buffer }>(h.ctx.db, "SELECT s.ciphertext FROM secrets s JOIN amazon_listing_connections a ON a.secret_id = s.id");
     assert.ok(!stored!.ciphertext.toString("utf8").includes("Atzr|"), "refresh token encrypted at rest");
 
     // "Ändern": only the marketplaces, credentials stay; the secret is not rewritten.
     const before = await one<{ secret_id: string }>(h.ctx.db, "SELECT secret_id FROM amazon_listing_connections");
-    await saveAmazonListingConnection(h.ctx, s.owner, { marketplaceIds: [DE, FR] });
+    await saveAmazonListingConnection(h.ctx, s.owner, { accountId: account.id, marketplaceIds: [DE, FR] });
     const afterChange = await one<{ secret_id: string; marketplace_ids: string[] }>(h.ctx.db, "SELECT secret_id, marketplace_ids FROM amazon_listing_connections");
     assert.equal(afterChange!.secret_id, before!.secret_id);
     assert.deepEqual(afterChange!.marketplace_ids, [DE, FR]);
     // A new refresh token replaces the secret and removes the old one.
-    await saveAmazonListingConnection(h.ctx, s.owner, { refreshToken: "Atzr|other-token" });
+    await saveAmazonListingConnection(h.ctx, s.owner, { accountId: account.id, refreshToken: "Atzr|other-token" });
     assert.equal((await many(h.ctx.db, "SELECT 1 FROM secrets WHERE purpose = 'amazon_sp_api'")).length, 1);
 
-    const check = await checkAmazonListingConnection(h.ctx, s.owner);
+    const check = await checkAmazonListingConnection(h.ctx, s.owner, account.id);
     assert.equal(check.ok, false, "the fake only knows the original refresh token");
     assert.match(check.detail, /Refresh-Token/);
-    await saveAmazonListingConnection(h.ctx, s.owner, { refreshToken: APP.refreshToken });
-    assert.deepEqual((await checkAmazonListingConnection(h.ctx, s.owner)).ok, true);
+    await saveAmazonListingConnection(h.ctx, s.owner, { accountId: account.id, refreshToken: APP.refreshToken });
+    assert.deepEqual((await checkAmazonListingConnection(h.ctx, s.owner, account.id)).ok, true);
 
-    await deleteAmazonListingConnection(h.ctx, s.owner);
-    assert.equal((await getAmazonListingSettings(h.ctx, s.owner)).configured, false);
+    await deleteAmazonListingConnection(h.ctx, s.owner, account.id);
+    assert.equal((await getAmazonListingSettings(h.ctx, s.owner)).accounts.length, 0);
     assert.equal((await many(h.ctx.db, "SELECT 1 FROM secrets WHERE purpose = 'amazon_sp_api'")).length, 0);
   });
 
@@ -84,7 +85,9 @@ describe("Amazon-Angebot aus dem Fall deaktivieren", () => {
     const { h, amz, s, caseId } = await setup();
     await code(lookupAmazonListing(h.ctx, s.agent, caseId, { sku: "TEST-SKU-1", marketplaceId: DE }), "NOT_CONNECTED");
     await connect(h, amz, s);
-    assert.deepEqual((await getCase(h.ctx, s.agent, caseId)).amazonListings, { marketplaceIds: [DE], refundsEnabled: false });
+    const access = (await getCase(h.ctx, s.agent, caseId)).amazonListings;
+    assert.deepEqual({ ...access, accounts: undefined }, { marketplaceIds: [DE], refundsEnabled: false, accounts: undefined });
+    assert.equal(access?.accounts.length, 1);
 
     const listing = await lookupAmazonListing(h.ctx, s.agent, caseId, { sku: "TEST-SKU-1", marketplaceId: DE });
     assert.equal(listing.asin, "B0TEST0001");
@@ -166,7 +169,7 @@ describe("Amazon-Angebot aus dem Fall deaktivieren", () => {
 
     // Another workspace sees neither the access nor this case.
     const other = await seedWorkspace(h, "Anderer Händler");
-    assert.equal((await getAmazonListingSettings(h.ctx, other.owner)).configured, false);
+    assert.equal((await getAmazonListingSettings(h.ctx, other.owner)).accounts.length, 0);
     await code(lookupAmazonListing(h.ctx, other.owner, caseId, { sku: "TEST-SKU-1", marketplaceId: DE }), "NOT_FOUND");
     await connect(h, amz, other);
     await code(closeAmazonOffer(h.ctx, other.owner, caseId, { sku: "TEST SKU/2", marketplaceId: DE, confirm: true }), "NOT_FOUND");

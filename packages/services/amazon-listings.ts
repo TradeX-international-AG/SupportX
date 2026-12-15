@@ -19,6 +19,8 @@ export interface AmazonConnectionRow {
   workspace_id: string;
   region: AmazonRegion;
   seller_id: string;
+  /** Name people see when they pick the account; null = shown by the masked seller ID. */
+  label: string | null;
   marketplace_ids: string[];
   /** Null when the installation's app (.env) is used. */
   client_id: string | null;
@@ -40,8 +42,47 @@ export interface AmazonSecret {
 
 const PENDING_STALE_MS = 5 * 60_000;
 
-export async function loadConnection(q: Queryable, workspaceId: string): Promise<AmazonConnectionRow | null> {
-  return one<AmazonConnectionRow>(q, "SELECT * FROM amazon_listing_connections WHERE workspace_id = $1", [workspaceId]);
+/** All Amazon seller accounts of the workspace, oldest first. */
+export async function loadConnections(q: Queryable, workspaceId: string): Promise<AmazonConnectionRow[]> {
+  return many<AmazonConnectionRow>(q, "SELECT * FROM amazon_listing_connections WHERE workspace_id = $1 ORDER BY created_at, id", [workspaceId]);
+}
+
+export async function loadConnectionById(q: Queryable, workspaceId: string, id: string): Promise<AmazonConnectionRow | null> {
+  if (!/^[0-9a-f-]{36}$/i.test(id)) return null;
+  return one<AmazonConnectionRow>(q, "SELECT * FROM amazon_listing_connections WHERE workspace_id = $1 AND id = $2", [workspaceId, id]);
+}
+
+/** The account's name for people: its label, else the masked seller ID. */
+export const accountName = (row: Pick<AmazonConnectionRow, "label" | "seller_id">): string => row.label ?? `Konto ${maskIdentifier(row.seller_id)}`;
+
+/**
+ * The account an action in a case uses: the chosen one, or the only one. With
+ * several accounts and none chosen the person must pick, nothing is guessed.
+ */
+export async function pickConnection(q: Queryable, workspaceId: string, accountId: string | undefined): Promise<AmazonConnectionRow> {
+  if (accountId) {
+    const row = await loadConnectionById(q, workspaceId, accountId);
+    if (!row) throw new ServiceError(404, "ACCOUNT_NOT_FOUND", "Dieses Amazon-Konto gibt es nicht (mehr). Bitte neu wählen.");
+    return row;
+  }
+  const rows = await loadConnections(q, workspaceId);
+  if (rows.length === 0) throw new ServiceError(409, "NOT_CONNECTED", "Kein Amazon-Zugang hinterlegt. Bitte in den Einstellungen unter „Amazon-Konten“ eintragen.");
+  if (rows.length > 1) throw new ServiceError(400, "ACCOUNT_REQUIRED", "Es sind mehrere Amazon-Konten verbunden. Bitte das Konto wählen.");
+  return rows[0]!;
+}
+
+async function ownedConnection(q: Queryable, workspaceId: string, id: string): Promise<AmazonConnectionRow> {
+  const row = await loadConnectionById(q, workspaceId, id);
+  if (!row) throw new ServiceError(404, "NOT_FOUND", "Dieses Amazon-Konto ist nicht hinterlegt.");
+  return row;
+}
+
+/** Trimmed account name, or undefined when empty. */
+export function cleanLabel(v: string | undefined): string | undefined {
+  const t = v?.trim().replace(/\s+/g, " ");
+  if (!t) return undefined;
+  if (t.length > 60) throw new ServiceError(400, "INVALID", "Der Name des Kontos ist zu lang (höchstens 60 Zeichen).");
+  return t;
 }
 
 /** Credentials of the stored access, for an SP-API client. Server only. */
@@ -79,27 +120,33 @@ async function clientFor(ctx: AppContext, q: Queryable, row: AmazonConnectionRow
 
 /** What the settings page may see: identifiers masked, secrets only as "hinterlegt". */
 export async function getAmazonListingSettings(ctx: AppContext, actor: Actor) {
-  const row = await loadConnection(ctx.db, actor.workspaceId);
+  const rows = await loadConnections(ctx.db, actor.workspaceId);
   // Whether this installation has its own SP-API app: then a merchant only clicks "Bei Amazon anmelden".
   const operatorApp = !!operatorAmazonApp(ctx.config);
-  if (!row) return { configured: false as const, operatorApp, marketplaces: AMAZON_MARKETPLACES };
   return {
-    configured: true as const,
     operatorApp,
-    viaOperatorApp: row.operator_app,
     marketplaces: AMAZON_MARKETPLACES,
-    region: row.region,
-    sellerIdHint: maskIdentifier(row.seller_id),
-    clientIdHint: row.client_id ? maskIdentifier(row.client_id) : null,
-    marketplaceIds: row.marketplace_ids,
-    status: row.status,
-    lastCheckedAt: row.last_checked_at,
-    lastError: row.last_error,
-    refundsEnabled: row.refunds_enabled,
+    accounts: rows.map((row) => ({
+      id: row.id,
+      label: row.label,
+      name: accountName(row),
+      viaOperatorApp: row.operator_app,
+      region: row.region,
+      sellerIdHint: maskIdentifier(row.seller_id),
+      clientIdHint: row.client_id ? maskIdentifier(row.client_id) : null,
+      marketplaceIds: row.marketplace_ids,
+      status: row.status,
+      lastCheckedAt: row.last_checked_at,
+      lastError: row.last_error,
+      refundsEnabled: row.refunds_enabled,
+    })),
   };
 }
 
 export interface AmazonConnectionInput {
+  /** The account to change; absent = add another account. */
+  accountId?: string;
+  label?: string;
   region?: string;
   marketplaceIds?: string[];
   sellerId?: string;
@@ -119,7 +166,8 @@ export async function saveAmazonListingConnection(ctx: AppContext, actor: Actor,
   requireRole(actor, ["owner"]);
   const t = (v?: string) => v?.trim() || undefined;
   await withTx(ctx.db, async (tx) => {
-    const existing = await loadConnection(tx, actor.workspaceId);
+    const existing = input.accountId ? await ownedConnection(tx, actor.workspaceId, input.accountId) : null;
+    const label = input.label === undefined ? existing?.label ?? null : cleanLabel(input.label) ?? null;
     const region = (t(input.region) ?? existing?.region) as AmazonRegion | undefined;
     if (!region || !["eu", "na", "fe"].includes(region)) throw new ServiceError(400, "INVALID", "Bitte die Amazon-Region wählen.");
     const marketplaceIds = input.marketplaceIds ? [...new Set(input.marketplaceIds.map((m) => m.trim()).filter(Boolean))] : existing?.marketplace_ids ?? [];
@@ -148,50 +196,68 @@ export async function saveAmazonListingConnection(ctx: AppContext, actor: Actor,
       throw new ServiceError(400, "INVALID", (error as Error).message);
     }
     const secretChanged = !old || existing!.operator_app || clientSecret !== old.clientSecret || refreshToken !== old.refreshToken;
+    const other = await one<{ id: string }>(tx, "SELECT id FROM amazon_listing_connections WHERE workspace_id = $1 AND seller_id = $2", [actor.workspaceId, sellerId]);
+    if (other && other.id !== existing?.id) throw new ServiceError(409, "ACCOUNT_EXISTS", "Dieses Amazon-Konto (Verkäufer-ID) ist schon verbunden. Bitte dort „Ändern“ nutzen.");
     const secretId = secretChanged ? await ctx.secrets.store(tx, actor.workspaceId, "amazon_sp_api", JSON.stringify({ clientSecret, refreshToken } satisfies AmazonSecret)) : existing!.secret_id;
-    await tx.query(
-      `INSERT INTO amazon_listing_connections (workspace_id, region, seller_id, marketplace_ids, client_id, secret_id, api_base_url, token_url, operator_app)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, false)
-       ON CONFLICT (workspace_id) DO UPDATE SET region = EXCLUDED.region, seller_id = EXCLUDED.seller_id, marketplace_ids = EXCLUDED.marketplace_ids,
-         client_id = EXCLUDED.client_id, operator_app = false, secret_id = EXCLUDED.secret_id, api_base_url = EXCLUDED.api_base_url, token_url = EXCLUDED.token_url,
-         status = 'configured', last_error = NULL, updated_at = now()`,
-      [actor.workspaceId, region, sellerId, marketplaceIds, clientId, secretId, apiBaseUrl, tokenUrl],
-    );
+    let accountId: string;
+    if (existing) {
+      await tx.query(
+        `UPDATE amazon_listing_connections SET label = $3, region = $4, seller_id = $5, marketplace_ids = $6, client_id = $7, operator_app = false, secret_id = $8,
+           api_base_url = $9, token_url = $10, status = 'configured', last_error = NULL, updated_at = now()
+         WHERE workspace_id = $1 AND id = $2`,
+        [actor.workspaceId, existing.id, label, region, sellerId, marketplaceIds, clientId, secretId, apiBaseUrl, tokenUrl],
+      );
+      accountId = existing.id;
+    } else {
+      const res = await tx.query<{ id: string }>(
+        `INSERT INTO amazon_listing_connections (workspace_id, label, region, seller_id, marketplace_ids, client_id, secret_id, api_base_url, token_url, operator_app)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, false) RETURNING id`,
+        [actor.workspaceId, label, region, sellerId, marketplaceIds, clientId, secretId, apiBaseUrl, tokenUrl],
+      );
+      accountId = res.rows[0]!.id;
+    }
     if (existing && secretChanged) await tx.query("DELETE FROM secrets WHERE workspace_id = $1 AND id = $2", [actor.workspaceId, existing.secret_id]);
-    await audit(tx, actor, existing ? "amazon_listings.changed" : "amazon_listings.connected", "workspace", actor.workspaceId, { region, marketplaceIds, secretReplaced: !!existing && secretChanged });
+    await audit(tx, actor, existing ? "amazon_listings.changed" : "amazon_listings.connected", "workspace", actor.workspaceId, { accountId, region, marketplaceIds, secretReplaced: !!existing && secretChanged });
   });
 }
 
 /** Owner switches refunds from the case on or off. Off by default. */
-export async function setAmazonRefundsEnabled(ctx: AppContext, actor: Actor, enabled: boolean): Promise<void> {
+/** Owner switches refunds from the case on or off for one account. Off by default. */
+export async function setAmazonRefundsEnabled(ctx: AppContext, actor: Actor, accountId: string, enabled: boolean): Promise<void> {
   requireRole(actor, ["owner"]);
   if (actor.type !== "user") throw new ServiceError(403, "FORBIDDEN", "Nur ein Mensch schaltet Erstattungen frei.");
-  const res = await ctx.db.query("UPDATE amazon_listing_connections SET refunds_enabled = $2, status = CASE WHEN $2 THEN 'configured' ELSE status END, updated_at = now() WHERE workspace_id = $1", [actor.workspaceId, enabled]);
-  if (!res.rowCount) throw new ServiceError(404, "NOT_FOUND", "Kein Amazon-Zugang hinterlegt.");
-  await audit(ctx.db, actor, enabled ? "amazon_refunds.enabled" : "amazon_refunds.disabled", "workspace", actor.workspaceId);
+  const row = await ownedConnection(ctx.db, actor.workspaceId, accountId);
+  await ctx.db.query("UPDATE amazon_listing_connections SET refunds_enabled = $3, status = CASE WHEN $3 THEN 'configured' ELSE status END, updated_at = now() WHERE workspace_id = $1 AND id = $2", [actor.workspaceId, row.id, enabled]);
+  await audit(ctx.db, actor, enabled ? "amazon_refunds.enabled" : "amazon_refunds.disabled", "workspace", actor.workspaceId, { accountId: row.id });
 }
 
-export async function deleteAmazonListingConnection(ctx: AppContext, actor: Actor): Promise<void> {
+/** Owner renames an account (the name people pick in a case). Empty = masked seller ID. */
+export async function renameAmazonAccount(ctx: AppContext, actor: Actor, accountId: string, label: string): Promise<void> {
+  requireRole(actor, ["owner"]);
+  const row = await ownedConnection(ctx.db, actor.workspaceId, accountId);
+  await ctx.db.query("UPDATE amazon_listing_connections SET label = $3, updated_at = now() WHERE workspace_id = $1 AND id = $2", [actor.workspaceId, row.id, cleanLabel(label) ?? null]);
+  await audit(ctx.db, actor, "amazon_listings.renamed", "workspace", actor.workspaceId, { accountId: row.id });
+}
+
+export async function deleteAmazonListingConnection(ctx: AppContext, actor: Actor, accountId: string): Promise<void> {
   requireRole(actor, ["owner"]);
   await withTx(ctx.db, async (tx) => {
-    const row = await loadConnection(tx, actor.workspaceId);
-    if (!row) throw new ServiceError(404, "NOT_FOUND", "Kein Amazon-Zugang hinterlegt.");
-    await tx.query("DELETE FROM amazon_listing_connections WHERE workspace_id = $1", [actor.workspaceId]);
+    const row = await ownedConnection(tx, actor.workspaceId, accountId);
+    await tx.query("DELETE FROM amazon_listing_connections WHERE workspace_id = $1 AND id = $2", [actor.workspaceId, row.id]);
     await tx.query("DELETE FROM secrets WHERE workspace_id = $1 AND id = $2", [actor.workspaceId, row.secret_id]);
-    await audit(tx, actor, "amazon_listings.removed", "workspace", actor.workspaceId);
+    await audit(tx, actor, "amazon_listings.removed", "workspace", actor.workspaceId, { accountId: row.id });
   });
 }
 
-export async function checkAmazonListingConnection(ctx: AppContext, actor: Actor): Promise<{ ok: boolean; detail: string }> {
+export async function checkAmazonListingConnection(ctx: AppContext, actor: Actor, accountId: string): Promise<{ ok: boolean; detail: string }> {
   requireRole(actor, ["owner"]);
-  const row = await loadConnection(ctx.db, actor.workspaceId);
-  if (!row) throw new ServiceError(404, "NOT_FOUND", "Kein Amazon-Zugang hinterlegt.");
+  const row = await ownedConnection(ctx.db, actor.workspaceId, accountId);
   let result = await (await clientFor(ctx, ctx.db, row)).checkAccess(row.marketplace_ids[0]!);
   if (result.ok && row.refunds_enabled) {
     const refunds = await new AmazonRefundsClient(await amazonClientConfig(ctx, ctx.db, row)).checkAccess(row.marketplace_ids[0]!, ctx.now());
     result = { ok: refunds.ok, detail: `${result.detail} ${refunds.detail}` };
   }
-  await ctx.db.query("UPDATE amazon_listing_connections SET status = $2, last_error = $3, last_checked_at = now() WHERE workspace_id = $1", [actor.workspaceId, result.ok ? "ok" : "error", result.ok ? null : result.detail]);
+  await ctx.db.query("UPDATE amazon_listing_connections SET status = $3, last_error = $4, last_checked_at = now() WHERE workspace_id = $1 AND id = $2", [actor.workspaceId, row.id, result.ok ? "ok" : "error", result.ok ? null : result.detail]);
   return result;
 }
 
@@ -204,11 +270,10 @@ async function assertCase(q: Queryable, workspaceId: string, conversationId: str
   if (!ok) throw new ServiceError(404, "NOT_FOUND", "Fall nicht gefunden.");
 }
 
-function checkedTarget(row: AmazonConnectionRow | null, input: { sku: string; marketplaceId: string }): { row: AmazonConnectionRow; sku: string; marketplaceId: string } {
-  if (!row) throw new ServiceError(409, "NOT_CONNECTED", "Kein Amazon-Zugang hinterlegt. Bitte in den Einstellungen unter „Amazon-Angebote“ eintragen.");
+function checkedTarget(row: AmazonConnectionRow, input: { sku: string; marketplaceId: string }): { row: AmazonConnectionRow; sku: string; marketplaceId: string } {
   const sku = input.sku?.trim() ?? "";
   if (!sku || sku.length > 200) throw new ServiceError(400, "INVALID", "Bitte die Amazon-SKU (Händler-SKU) angeben.");
-  if (!row.marketplace_ids.includes(input.marketplaceId)) throw new ServiceError(400, "INVALID", "Dieser Marktplatz ist für den Amazon-Zugang nicht freigegeben.");
+  if (!row.marketplace_ids.includes(input.marketplaceId)) throw new ServiceError(400, "INVALID", `Dieser Marktplatz ist für das Amazon-Konto „${accountName(row)}“ nicht freigegeben.`);
   return { row, sku, marketplaceId: input.marketplaceId };
 }
 
@@ -222,13 +287,13 @@ function view(listing: ListingInfo): ListingView {
 }
 
 /** Read the listing as Amazon has it now, so the person sees what would be closed. Changes nothing. */
-export async function lookupAmazonListing(ctx: AppContext, actor: Actor, conversationId: string, input: { sku: string; marketplaceId: string }): Promise<ListingView> {
+export async function lookupAmazonListing(ctx: AppContext, actor: Actor, conversationId: string, input: { sku: string; marketplaceId: string; accountId?: string }): Promise<ListingView> {
   requireRole(actor, ["owner", "agent"]);
   await assertCase(ctx.db, actor.workspaceId, conversationId);
-  const { row, sku, marketplaceId } = checkedTarget(await loadConnection(ctx.db, actor.workspaceId), input);
+  const { row, sku, marketplaceId } = checkedTarget(await pickConnection(ctx.db, actor.workspaceId, input.accountId), input);
   try {
     const listing = await (await clientFor(ctx, ctx.db, row)).getListing(sku, marketplaceId);
-    if (!listing) throw new ServiceError(404, "LISTING_NOT_FOUND", `Unter der SKU „${sku}“ gibt es in diesem Konto auf ${amazonMarketplace(marketplaceId)?.label ?? marketplaceId} kein Angebot.`);
+    if (!listing) throw new ServiceError(404, "LISTING_NOT_FOUND", `Unter der SKU „${sku}“ gibt es im Konto „${accountName(row)}“ auf ${amazonMarketplace(marketplaceId)?.label ?? marketplaceId} kein Angebot.`);
     return view(listing);
   } catch (error) {
     if (error instanceof ServiceError) throw error;
@@ -248,12 +313,12 @@ export interface CloseOfferResult {
  * Close the offer. Needs confirm=true from the confirmation dialog and the ASIN
  * the person saw, so a listing that changed in between is not closed blindly.
  */
-export async function closeAmazonOffer(ctx: AppContext, actor: Actor, conversationId: string, input: { sku: string; marketplaceId: string; confirm: boolean; expectedAsin?: string }): Promise<CloseOfferResult> {
+export async function closeAmazonOffer(ctx: AppContext, actor: Actor, conversationId: string, input: { sku: string; marketplaceId: string; accountId?: string; confirm: boolean; expectedAsin?: string }): Promise<CloseOfferResult> {
   if (actor.type !== "user") throw new ServiceError(403, "FORBIDDEN", "Ein Amazon-Angebot deaktiviert nur ein Mensch, nie eine Automatik.");
   requireRole(actor, ["owner", "agent"]);
   if (input.confirm !== true) throw new ServiceError(400, "CONFIRM_REQUIRED", "Bitte das Deaktivieren im Dialog bestätigen.");
   await assertCase(ctx.db, actor.workspaceId, conversationId);
-  const { row, sku, marketplaceId } = checkedTarget(await loadConnection(ctx.db, actor.workspaceId), input);
+  const { row, sku, marketplaceId } = checkedTarget(await pickConnection(ctx.db, actor.workspaceId, input.accountId), input);
   const client = await clientFor(ctx, ctx.db, row);
 
   let listing: ListingInfo | null;
@@ -274,9 +339,9 @@ export async function closeAmazonOffer(ctx: AppContext, actor: Actor, conversati
       [actor.workspaceId, marketplaceId, sku, new Date(ctx.now().getTime() - PENDING_STALE_MS)],
     );
     const res = await tx.query<{ id: string }>(
-      `INSERT INTO listing_actions (workspace_id, conversation_id, action, marketplace_id, sku, asin, item_name, state, requested_by)
-       VALUES ($1, $2, 'close_offer', $3, $4, $5, $6, 'pending', $7) ON CONFLICT DO NOTHING RETURNING id`,
-      [actor.workspaceId, conversationId, marketplaceId, sku, listing!.asin ?? null, listing!.itemName?.slice(0, 500) ?? null, actor.userId],
+      `INSERT INTO listing_actions (workspace_id, conversation_id, connection_id, action, marketplace_id, sku, asin, item_name, state, requested_by)
+       VALUES ($1, $2, $3, 'close_offer', $4, $5, $6, $7, 'pending', $8) ON CONFLICT DO NOTHING RETURNING id`,
+      [actor.workspaceId, conversationId, row.id, marketplaceId, sku, listing!.asin ?? null, listing!.itemName?.slice(0, 500) ?? null, actor.userId],
     );
     if (!res.rows[0]) throw new ServiceError(409, "IN_PROGRESS", "Für dieses Angebot läuft gerade schon eine Anfrage.");
     return res.rows[0].id;
@@ -298,7 +363,7 @@ export async function closeAmazonOffer(ctx: AppContext, actor: Actor, conversati
     await tx.query("UPDATE listing_actions SET state = $3, submission_id = $4, issues = $5, error = $6, finished_at = now() WHERE workspace_id = $1 AND id = $2", [
       actor.workspaceId, actionId, result.state, result.submissionId ?? null, JSON.stringify(result.issues), error,
     ]);
-    await audit(tx, actor, `amazon.offer_close_${result.state}`, "conversation", conversationId, { sku, marketplaceId, asin: listing!.asin, submissionId: result.submissionId, listingActionId: actionId });
+    await audit(tx, actor, `amazon.offer_close_${result.state}`, "conversation", conversationId, { accountId: row.id, sku, marketplaceId, asin: listing!.asin, submissionId: result.submissionId, listingActionId: actionId });
   });
   if (result.state === "rejected" && result.issues.length === 0) throw new ServiceError(502, "AMAZON_ERROR", error ?? "Amazon hat die Änderung abgelehnt.");
   return result;
@@ -307,15 +372,29 @@ export async function closeAmazonOffer(ctx: AppContext, actor: Actor, conversati
 export async function listCaseListingActions(q: Queryable, workspaceId: string, conversationId: string) {
   return many(
     q,
-    `SELECT a.id, a.platform, a.action, a.marketplace_id, a.sku, a.asin, a.item_name, a.state, a.submission_id, a.issues, a.error, a.created_at, a.finished_at, u.display_name AS requested_by
+    `SELECT a.id, a.platform, a.action, a.marketplace_id, a.sku, a.asin, a.item_name, a.state, a.submission_id, a.issues, a.error, a.created_at, a.finished_at, u.display_name AS requested_by,
+            coalesce(c.label, 'Konto ' || left(c.seller_id, 6) || '…' || right(c.seller_id, 4)) AS account_name
        FROM listing_actions a JOIN users u ON u.id = a.requested_by
+       LEFT JOIN amazon_listing_connections c ON c.workspace_id = a.workspace_id AND c.id = a.connection_id
       WHERE a.workspace_id = $1 AND a.conversation_id = $2 ORDER BY a.created_at`,
     [workspaceId, conversationId],
   );
 }
 
-/** For the case view: is the button available, and for which marketplaces. No credentials. */
-export async function caseAmazonListingAccess(q: Queryable, workspaceId: string): Promise<{ marketplaceIds: string[]; refundsEnabled: boolean } | null> {
-  const row = await one<{ marketplace_ids: string[]; refunds_enabled: boolean }>(q, "SELECT marketplace_ids, refunds_enabled FROM amazon_listing_connections WHERE workspace_id = $1", [workspaceId]);
-  return row ? { marketplaceIds: row.marketplace_ids, refundsEnabled: row.refunds_enabled } : null;
+export interface CaseAmazonAccount {
+  id: string;
+  name: string;
+  marketplaceIds: string[];
+  refundsEnabled: boolean;
+}
+
+/**
+ * For the case view: are the buttons available, for which accounts and
+ * marketplaces. No credentials. marketplaceIds/refundsEnabled summarise all accounts.
+ */
+export async function caseAmazonListingAccess(q: Queryable, workspaceId: string): Promise<{ marketplaceIds: string[]; refundsEnabled: boolean; accounts: CaseAmazonAccount[] } | null> {
+  const rows = await loadConnections(q, workspaceId);
+  if (rows.length === 0) return null;
+  const accounts = rows.map((r) => ({ id: r.id, name: accountName(r), marketplaceIds: r.marketplace_ids, refundsEnabled: r.refunds_enabled }));
+  return { marketplaceIds: [...new Set(accounts.flatMap((a) => a.marketplaceIds))], refundsEnabled: accounts.some((a) => a.refundsEnabled), accounts };
 }

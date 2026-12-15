@@ -4,7 +4,7 @@ import { parseAmountInput } from "../core/refund-list.ts";
 import { AmazonRefundsClient } from "../connectors/amazon/refunds.ts";
 import { HttpError } from "../connectors/http.ts";
 import { many, one, withTx, type Queryable } from "../storage/db.ts";
-import { amazonClientConfig, loadConnection, type AmazonConnectionRow } from "./amazon-listings.ts";
+import { accountName, amazonClientConfig, loadConnectionById, loadConnections, pickConnection, type AmazonConnectionRow } from "./amazon-listings.ts";
 import { audit } from "./audit.ts";
 import { requireRole, ServiceError, type Actor, type AppContext } from "./context.ts";
 
@@ -32,6 +32,7 @@ interface RefundRow {
   total_cents: number;
   currency: string;
   feed_id: string | null;
+  connection_id: string | null;
 }
 
 async function assertCase(q: Queryable, workspaceId: string, conversationId: string): Promise<void> {
@@ -45,11 +46,13 @@ function humanOnly(actor: Actor): asserts actor is Extract<Actor, { type: "user"
   requireRole(actor, ["owner", "agent"]);
 }
 
-async function enabledConnection(q: Queryable, workspaceId: string): Promise<AmazonConnectionRow> {
-  const row = await loadConnection(q, workspaceId);
-  if (!row) throw new ServiceError(409, "NOT_CONNECTED", "Kein Amazon-Zugang hinterlegt. Bitte in den Einstellungen unter „Amazon-Angebote“ eintragen.");
-  if (!row.refunds_enabled) throw new ServiceError(409, "REFUNDS_OFF", "Erstattungen über Amazon sind nicht freigeschaltet. Der Inhaber schaltet sie in den Einstellungen unter „Amazon-Angebote“ ein.");
+function refundsOn(row: AmazonConnectionRow): AmazonConnectionRow {
+  if (!row.refunds_enabled) throw new ServiceError(409, "REFUNDS_OFF", `Erstattungen über das Amazon-Konto „${accountName(row)}“ sind nicht freigeschaltet. Der Inhaber schaltet sie in den Einstellungen unter „Amazon-Konten“ ein.`);
   return row;
+}
+
+async function enabledConnection(q: Queryable, workspaceId: string, accountId: string | undefined): Promise<AmazonConnectionRow> {
+  return refundsOn(await pickConnection(q, workspaceId, accountId));
 }
 
 async function client(ctx: AppContext, row: AmazonConnectionRow): Promise<AmazonRefundsClient> {
@@ -74,20 +77,48 @@ async function readOrder(ctx: AppContext, row: AmazonConnectionRow, orderId: str
     if (error instanceof ServiceError) throw error;
     throw new ServiceError(502, "AMAZON_ERROR", (error as Error).message);
   }
-  if (!order || order.items.length === 0) throw new ServiceError(404, "ORDER_NOT_FOUND", `Die Bestellung ${orderId} gibt es in diesem Amazon-Konto nicht.`);
+  if (!order || order.items.length === 0) throw new ServiceError(404, "ORDER_NOT_FOUND", `Die Bestellung ${orderId} gibt es im Amazon-Konto „${accountName(row)}“ nicht.`);
   if (!row.marketplace_ids.includes(order.marketplaceId)) {
-    throw new ServiceError(409, "MARKETPLACE_NOT_ALLOWED", `Die Bestellung ist auf ${amazonMarketplace(order.marketplaceId)?.label ?? order.marketplaceId}. Dieser Marktplatz ist für den Amazon-Zugang nicht freigegeben.`);
+    throw new ServiceError(409, "MARKETPLACE_NOT_ALLOWED", `Die Bestellung ist auf ${amazonMarketplace(order.marketplaceId)?.label ?? order.marketplaceId}. Dieser Marktplatz ist für das Amazon-Konto „${accountName(row)}“ nicht freigegeben.`);
   }
   return order;
 }
 
+/**
+ * The account that has the order. Chosen by the person, the only account, or —
+ * with several accounts and none chosen — the one account where Amazon knows the
+ * order (order numbers are unique at Amazon). Read only.
+ */
+async function findOrderAccount(ctx: AppContext, workspaceId: string, orderId: string, accountId: string | undefined): Promise<{ row: AmazonConnectionRow; order: AmazonOrderView }> {
+  const rows = accountId ? [] : await loadConnections(ctx.db, workspaceId);
+  if (accountId || rows.length <= 1) {
+    const row = await enabledConnection(ctx.db, workspaceId, accountId);
+    return { row, order: await readOrder(ctx, row, orderId) };
+  }
+  const enabled = rows.filter((r) => r.refunds_enabled);
+  if (enabled.length === 0) refundsOn(rows[0]!);
+  const errors: string[] = [];
+  for (const row of enabled) {
+    try {
+      return { row, order: await readOrder(ctx, row, orderId) };
+    } catch (error) {
+      if (error instanceof ServiceError && error.code === "ORDER_NOT_FOUND") continue;
+      errors.push(`${accountName(row)}: ${(error as Error).message}`);
+    }
+  }
+  if (errors.length > 0) throw new ServiceError(502, "AMAZON_ERROR", `Die Bestellung ${orderId} wurde nicht gefunden. ${errors.join(" · ")}`);
+  throw new ServiceError(404, "ORDER_NOT_FOUND", `Die Bestellung ${orderId} gibt es in keinem verbundenen Amazon-Konto mit freigeschalteten Erstattungen.`);
+}
+
 async function earlierRefunds(q: Queryable, workspaceId: string, orderId: string): Promise<RefundRow[]> {
-  return many<RefundRow>(q, "SELECT id, order_id, marketplace_id, state, lines, total_cents, currency, feed_id FROM marketplace_refunds WHERE workspace_id = $1 AND platform = 'amazon' AND order_id = $2 ORDER BY created_at", [workspaceId, orderId]);
+  return many<RefundRow>(q, "SELECT id, order_id, marketplace_id, state, lines, total_cents, currency, feed_id, connection_id FROM marketplace_refunds WHERE workspace_id = $1 AND platform = 'amazon' AND order_id = $2 ORDER BY created_at", [workspaceId, orderId]);
 }
 
 const counting = (rows: ReadonlyArray<RefundRow>): RefundLine[] => rows.filter((r) => COUNTING.includes(r.state)).flatMap((r) => r.lines);
 
 export interface RefundOrderView {
+  /** The Amazon account that has the order; send the refund with it. */
+  account: { id: string; name: string };
   order: AmazonOrderView;
   blocker: string | null;
   /** An earlier refund of this order is still open or unclear: no new one until it is settled. */
@@ -97,16 +128,16 @@ export interface RefundOrderView {
 }
 
 /** Reads the order at Amazon and what can still be refunded. Changes nothing. */
-export async function lookupAmazonRefundOrder(ctx: AppContext, actor: Actor, conversationId: string, input: { orderId: string }): Promise<RefundOrderView> {
+export async function lookupAmazonRefundOrder(ctx: AppContext, actor: Actor, conversationId: string, input: { orderId: string; accountId?: string }): Promise<RefundOrderView> {
   humanOnly(actor);
   await assertCase(ctx.db, actor.workspaceId, conversationId);
-  const row = await enabledConnection(ctx.db, actor.workspaceId);
   const orderId = orderIdOf(input.orderId);
-  const order = await readOrder(ctx, row, orderId);
+  const { row, order } = await findOrderAccount(ctx, actor.workspaceId, orderId, input.accountId);
   const earlier = await earlierRefunds(ctx.db, actor.workspaceId, orderId);
   const open = earlier.find((r) => ["pending", "submitted", "uncertain"].includes(r.state));
   const prior = counting(earlier);
   return {
+    account: { id: row.id, name: accountName(row) },
     order,
     blocker: refundBlocker(order),
     openRefund: open ? { id: open.id, state: open.state } : null,
@@ -120,6 +151,8 @@ export async function lookupAmazonRefundOrder(ctx: AppContext, actor: Actor, con
 
 export interface IssueRefundInput {
   orderId: string;
+  /** The account from the lookup. Needed when several accounts are connected. */
+  accountId?: string;
   reason: string;
   lines: Array<{ orderItemId: string; principal?: string; shipping?: string }>;
   confirm: boolean;
@@ -148,7 +181,7 @@ export async function issueAmazonRefund(ctx: AppContext, actor: Actor, conversat
   humanOnly(actor);
   if (input.confirm !== true) throw new ServiceError(400, "CONFIRM_REQUIRED", "Bitte die Erstattung im Dialog bestätigen.");
   await assertCase(ctx.db, actor.workspaceId, conversationId);
-  const row = await enabledConnection(ctx.db, actor.workspaceId);
+  const row = await enabledConnection(ctx.db, actor.workspaceId, input.accountId);
   const orderId = orderIdOf(input.orderId);
   if (!isAmazonRefundReason(input.reason)) throw new ServiceError(400, "INVALID", "Bitte einen Grund für die Erstattung wählen.");
   const reason = input.reason;
@@ -177,9 +210,9 @@ export async function issueAmazonRefund(ctx: AppContext, actor: Actor, conversat
       return { ...l, title: item?.title?.slice(0, 300), sku: item?.sku?.slice(0, 200) };
     });
     const res = await tx.query<{ id: string }>(
-      `INSERT INTO marketplace_refunds (workspace_id, conversation_id, platform, marketplace_id, order_id, reason, currency, total_cents, lines, state, requested_by)
-       VALUES ($1, $2, 'amazon', $3, $4, $5, $6, $7, $8, 'pending', $9) RETURNING id`,
-      [actor.workspaceId, conversationId, order.marketplaceId, orderId, reason, order.currency, check.totalCents, JSON.stringify(lines), actor.userId],
+      `INSERT INTO marketplace_refunds (workspace_id, conversation_id, connection_id, platform, marketplace_id, order_id, reason, currency, total_cents, lines, state, requested_by)
+       VALUES ($1, $2, $3, 'amazon', $4, $5, $6, $7, $8, $9, 'pending', $10) RETURNING id`,
+      [actor.workspaceId, conversationId, row.id, order.marketplaceId, orderId, reason, order.currency, check.totalCents, JSON.stringify(lines), actor.userId],
     );
     return { id: res.rows[0]!.id, lines: check.lines, totalCents: check.totalCents };
   });
@@ -197,7 +230,7 @@ export async function issueAmazonRefund(ctx: AppContext, actor: Actor, conversat
       "UPDATE marketplace_refunds SET state = $3, feed_id = $4, error = $5, finished_at = CASE WHEN $3 = 'submitted' THEN NULL ELSE now() END WHERE workspace_id = $1 AND id = $2",
       [actor.workspaceId, reserved.id, result.state, result.feedId ?? null, result.error ?? null],
     );
-    await audit(tx, actor, `amazon.refund_${result.state}`, "conversation", conversationId, { orderId, totalCents: reserved.totalCents, currency: order.currency, reason, feedId: result.feedId, refundId: reserved.id });
+    await audit(tx, actor, `amazon.refund_${result.state}`, "conversation", conversationId, { accountId: row.id, orderId, totalCents: reserved.totalCents, currency: order.currency, reason, feedId: result.feedId, refundId: reserved.id });
   });
   return result;
 }
@@ -210,8 +243,11 @@ export async function checkAmazonRefund(ctx: AppContext, actor: Actor, conversat
   const refund = await one<RefundRow & { conversation_id: string }>(ctx.db, "SELECT * FROM marketplace_refunds WHERE workspace_id = $1 AND id = $2 AND conversation_id = $3", [actor.workspaceId, refundId, conversationId]);
   if (!refund) throw new ServiceError(404, "NOT_FOUND", "Erstattung nicht gefunden.");
   if (refund.state !== "submitted" || !refund.feed_id) return { state: refund.state, messages: [] };
-  const row = await loadConnection(ctx.db, actor.workspaceId);
-  if (!row) throw new ServiceError(409, "NOT_CONNECTED", "Kein Amazon-Zugang hinterlegt.");
+  // The account the refund was sent with; refunds from before several accounts existed have none.
+  const row = refund.connection_id
+    ? await loadConnectionById(ctx.db, actor.workspaceId, refund.connection_id)
+    : await pickConnection(ctx.db, actor.workspaceId, undefined).catch(() => null);
+  if (!row) throw new ServiceError(409, "NOT_CONNECTED", "Das Amazon-Konto dieser Erstattung ist nicht mehr verbunden. Bitte das Ergebnis in Seller Central nachsehen.");
   let feed;
   try {
     feed = await (await client(ctx, row)).getFeedResult(refund.feed_id);
@@ -267,8 +303,10 @@ export async function listCaseMarketplaceRefunds(q: Queryable, workspaceId: stri
   return many(
     q,
     `SELECT r.id, r.platform, r.marketplace_id, r.order_id, r.reason, r.currency, r.total_cents, r.lines, r.state, r.feed_id, r.result_messages, r.error,
-            r.created_at, r.checked_at, r.finished_at, u.display_name AS requested_by
+            r.created_at, r.checked_at, r.finished_at, u.display_name AS requested_by,
+            coalesce(c.label, 'Konto ' || left(c.seller_id, 6) || '…' || right(c.seller_id, 4)) AS account_name
        FROM marketplace_refunds r JOIN users u ON u.id = r.requested_by
+       LEFT JOIN amazon_listing_connections c ON c.workspace_id = r.workspace_id AND c.id = r.connection_id
       WHERE r.workspace_id = $1 AND r.conversation_id = $2 ORDER BY r.created_at`,
     [workspaceId, conversationId],
   );

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { after, afterEach, describe, it } from "node:test";
-import { checkAmazonListingConnection, saveAmazonListingConnection, setAmazonRefundsEnabled } from "../../packages/services/amazon-listings.ts";
+import { checkAmazonListingConnection, loadConnections, saveAmazonListingConnection, setAmazonRefundsEnabled } from "../../packages/services/amazon-listings.ts";
 import { checkAmazonRefund, issueAmazonRefund, lookupAmazonRefundOrder, settleUncertainAmazonRefund } from "../../packages/services/amazon-refunds.ts";
 import { getCase } from "../../packages/services/cases.ts";
 import type { ServiceError } from "../../packages/services/context.ts";
@@ -48,14 +48,16 @@ async function setup(): Promise<{ h: Harness; amz: FakeAmazon; s: SeededWorkspac
   return { h, amz, s, caseId: conv.id };
 }
 
+const accountOf = async (h: Harness, s: SeededWorkspace) => (await loadConnections(h.ctx.db, s.workspaceId))[0]!.id;
+
 describe("Erstattung bei Amazon aus dem Fall", () => {
   it("is off until the owner switches it on, and only a person can do it", async () => {
     const { h, s, caseId } = await setup();
     await code(lookupAmazonRefundOrder(h.ctx, s.agent, caseId, { orderId: ORDER }), "REFUNDS_OFF");
-    await code(setAmazonRefundsEnabled(h.ctx, s.agent, true), "FORBIDDEN");
-    await setAmazonRefundsEnabled(h.ctx, s.owner, true);
+    await code(setAmazonRefundsEnabled(h.ctx, s.agent, await accountOf(h, s), true), "FORBIDDEN");
+    await setAmazonRefundsEnabled(h.ctx, s.owner, await accountOf(h, s), true);
     assert.equal((await getCase(h.ctx, s.agent, caseId)).amazonListings?.refundsEnabled, true);
-    assert.equal((await checkAmazonListingConnection(h.ctx, s.owner)).ok, true);
+    assert.equal((await checkAmazonListingConnection(h.ctx, s.owner, await accountOf(h, s))).ok, true);
     await code(lookupAmazonRefundOrder(h.ctx, s.viewer, caseId, { orderId: ORDER }), "FORBIDDEN");
     await code(issueAmazonRefund(h.ctx, { type: "worker", workspaceId: s.workspaceId }, caseId, { orderId: ORDER, reason: "CustomerReturn", lines: [{ orderItemId: A, principal: "19,90" }], confirm: true, expectedTotalCents: 1990 }), "FORBIDDEN");
     // Another workspace cannot reach the case.
@@ -65,7 +67,7 @@ describe("Erstattung bei Amazon aus dem Fall", () => {
 
   it("reads the order, refunds on confirmation, fetches the result and caps later refunds", async () => {
     const { h, amz, s, caseId } = await setup();
-    await setAmazonRefundsEnabled(h.ctx, s.owner, true);
+    await setAmazonRefundsEnabled(h.ctx, s.owner, await accountOf(h, s), true);
     await code(lookupAmazonRefundOrder(h.ctx, s.agent, caseId, { orderId: "302-0000000-9999999" }), "ORDER_NOT_FOUND");
     const unshipped = await lookupAmazonRefundOrder(h.ctx, s.agent, caseId, { orderId: "302-0000000-0000002" });
     assert.match(unshipped.blocker!, /noch nicht versandt/);
@@ -112,7 +114,7 @@ describe("Erstattung bei Amazon aus dem Fall", () => {
 
   it("reports a rejection and blocks the order after an unclear send until a person checked Seller Central", async () => {
     const { h, amz, s, caseId } = await setup();
-    await setAmazonRefundsEnabled(h.ctx, s.owner, true);
+    await setAmazonRefundsEnabled(h.ctx, s.owner, await accountOf(h, s), true);
     const input = { orderId: ORDER, reason: "GeneralAdjustment", lines: [{ orderItemId: B, principal: "5,00" }], confirm: true as const, expectedTotalCents: 500 };
 
     amz.fault.feed = "reject";
@@ -134,10 +136,10 @@ describe("Erstattung bei Amazon aus dem Fall", () => {
 
   it("names the missing role when Amazon refuses orders", async () => {
     const { h, amz, s, caseId } = await setup();
-    await setAmazonRefundsEnabled(h.ctx, s.owner, true);
+    await setAmazonRefundsEnabled(h.ctx, s.owner, await accountOf(h, s), true);
     amz.fault.feed = "forbidden";
     await assert.rejects(lookupAmazonRefundOrder(h.ctx, s.agent, caseId, { orderId: ORDER }), /Inventory and Order Tracking/);
-    const check = await checkAmazonListingConnection(h.ctx, s.owner);
+    const check = await checkAmazonListingConnection(h.ctx, s.owner, await accountOf(h, s));
     assert.equal(check.ok, false);
     assert.match(check.detail, /Inventory and Order Tracking/);
   });

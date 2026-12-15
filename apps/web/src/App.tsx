@@ -145,8 +145,8 @@ export function App() {
       setOauthNotice(`Amazon-Anmeldung nicht abgeschlossen (${failed ?? "unvollständig"}).`);
       return;
     }
-    api<{ sellerIdHint: string }>("POST", "/api/oauth/amazon/complete", { code, state, sellingPartnerId: seller })
-      .then((r) => setOauthNotice(`Amazon-Verkäuferkonto ${r.sellerIdHint} verbunden. Bitte unter „Amazon-Angebote“ einmal „Verbindung testen“.`))
+    api<{ sellerIdHint: string; added: boolean }>("POST", "/api/oauth/amazon/complete", { code, state, sellingPartnerId: seller })
+      .then((r) => setOauthNotice(`Amazon-Verkäuferkonto ${r.sellerIdHint} ${r.added ? "verbunden" : "neu angemeldet"}. Bitte unter „Amazon-Konten“ einmal „Verbindung testen“.`))
       .catch((error: Error) => setOauthNotice(`Amazon-Anmeldung fehlgeschlagen: ${error.message}`));
   }, [me]);
 

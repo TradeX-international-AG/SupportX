@@ -8,7 +8,7 @@ import { operatorAmazonApp } from "../storage/config.ts";
 import { audit } from "./audit.ts";
 import { actorFor } from "./auth.ts";
 import { requireRole, ServiceError, type Actor, type AppContext } from "./context.ts";
-import { loadConnection, type AmazonSecret } from "./amazon-listings.ts";
+import { cleanLabel, type AmazonConnectionRow, type AmazonSecret } from "./amazon-listings.ts";
 
 /**
  * "Bei Amazon anmelden": the seller authorises the installation's own SP-API app
@@ -43,12 +43,13 @@ interface StateRow {
   user_id: string;
   region: AmazonRegion;
   marketplace_ids: string[];
+  label: string | null;
   state_hashes: string[];
   expires_at: Date;
 }
 
 /** Step 1: store the consent in progress and return the Seller Central consent link. */
-export async function startAmazonConsent(ctx: AppContext, actor: Actor, input: { region: string; marketplaceIds: string[] }): Promise<string> {
+export async function startAmazonConsent(ctx: AppContext, actor: Actor, input: { region: string; marketplaceIds: string[]; label?: string }): Promise<string> {
   requireRole(actor, ["owner"]);
   if (actor.type !== "user") throw new ServiceError(403, "FORBIDDEN", "Die Amazon-Anmeldung startet nur ein Mensch.");
   const app = requireOperatorApp(ctx);
@@ -62,12 +63,13 @@ export async function startAmazonConsent(ctx: AppContext, actor: Actor, input: {
     if (m.region !== region) throw new ServiceError(400, "INVALID", `${m.label} gehört nicht zur gewählten Region.`);
     return m;
   });
+  const label = cleanLabel(input.label) ?? null;
   const state = randomBytes(32).toString("base64url");
   await ctx.db.query(
-    `INSERT INTO amazon_oauth_states (workspace_id, user_id, region, marketplace_ids, state_hashes, expires_at) VALUES ($1, $2, $3, $4, $5, $6)
+    `INSERT INTO amazon_oauth_states (workspace_id, user_id, region, marketplace_ids, label, state_hashes, expires_at) VALUES ($1, $2, $3, $4, $5, $6, $7)
      ON CONFLICT (workspace_id) DO UPDATE SET user_id = EXCLUDED.user_id, region = EXCLUDED.region, marketplace_ids = EXCLUDED.marketplace_ids,
-       state_hashes = EXCLUDED.state_hashes, expires_at = EXCLUDED.expires_at, created_at = now()`,
-    [actor.workspaceId, actor.userId, region, marketplaceIds, [hash(state)], new Date(Date.now() + VALID_MS)],
+       label = EXCLUDED.label, state_hashes = EXCLUDED.state_hashes, expires_at = EXCLUDED.expires_at, created_at = now()`,
+    [actor.workspaceId, actor.userId, region, marketplaceIds, label, [hash(state)], new Date(Date.now() + VALID_MS)],
   );
   const url = new URL(`https://${markets[0]!.sellerCentral}/apps/authorize/consent`);
   url.searchParams.set("application_id", app.appId);
@@ -109,13 +111,17 @@ export async function continueAmazonConsent(ctx: AppContext, userId: string, inp
   return callback.toString();
 }
 
-/** Step 3 (redirect URI): exchange the code and store the access for the workspace. */
+/**
+ * Step 3 (redirect URI): exchange the code and store the access. The seller ID
+ * Amazon reports decides the account: a seller already connected is renewed,
+ * any other seller is added as a further account of the workspace.
+ */
 export async function completeAmazonConsent(
   ctx: AppContext,
   userId: string,
   input: { code: string; state: string; sellingPartnerId: string },
   fetchImpl?: typeof fetch,
-): Promise<{ sellerIdHint: string }> {
+): Promise<{ sellerIdHint: string; added: boolean }> {
   const app = requireOperatorApp(ctx);
   if (!input.code || !input.state) throw new ServiceError(400, "INVALID", "Amazon-Antwort unvollständig.");
   const sellerId = input.sellingPartnerId.trim();
@@ -134,19 +140,21 @@ export async function completeAmazonConsent(
   } catch (error) {
     throw new ServiceError(502, "AMAZON_ERROR", error instanceof HttpError || error instanceof Error ? error.message : String(error));
   }
+  let existing: AmazonConnectionRow | null = null;
   await withTx(ctx.db, async (tx) => {
-    const existing = await loadConnection(tx, row.workspace_id);
+    existing = await one<AmazonConnectionRow>(tx, "SELECT * FROM amazon_listing_connections WHERE workspace_id = $1 AND seller_id = $2", [row.workspace_id, sellerId]);
     const secretId = await ctx.secrets.store(tx, row.workspace_id, "amazon_sp_api", JSON.stringify({ refreshToken } satisfies AmazonSecret));
-    await tx.query(
-      `INSERT INTO amazon_listing_connections (workspace_id, region, seller_id, marketplace_ids, client_id, secret_id, operator_app)
-       VALUES ($1, $2, $3, $4, NULL, $5, true)
-       ON CONFLICT (workspace_id) DO UPDATE SET region = EXCLUDED.region, seller_id = EXCLUDED.seller_id, marketplace_ids = EXCLUDED.marketplace_ids,
-         client_id = NULL, operator_app = true, secret_id = EXCLUDED.secret_id, api_base_url = NULL, token_url = NULL,
-         status = 'configured', last_error = NULL, updated_at = now()`,
-      [row.workspace_id, row.region, sellerId, row.marketplace_ids, secretId],
+    const saved = await tx.query<{ id: string }>(
+      `INSERT INTO amazon_listing_connections (workspace_id, label, region, seller_id, marketplace_ids, client_id, secret_id, operator_app)
+       VALUES ($1, $2, $3, $4, $5, NULL, $6, true)
+       ON CONFLICT (workspace_id, seller_id) DO UPDATE SET label = coalesce(EXCLUDED.label, amazon_listing_connections.label), region = EXCLUDED.region,
+         marketplace_ids = EXCLUDED.marketplace_ids, client_id = NULL, operator_app = true, secret_id = EXCLUDED.secret_id, api_base_url = NULL, token_url = NULL,
+         status = 'configured', last_error = NULL, updated_at = now()
+       RETURNING id`,
+      [row.workspace_id, row.label, row.region, sellerId, row.marketplace_ids, secretId],
     );
     if (existing) await tx.query("DELETE FROM secrets WHERE workspace_id = $1 AND id = $2", [row.workspace_id, existing.secret_id]);
-    await audit(tx, actor, existing ? "amazon_listings.reauthorized" : "amazon_listings.connected", "workspace", row.workspace_id, { region: row.region, marketplaceIds: row.marketplace_ids, operatorApp: true });
+    await audit(tx, actor, existing ? "amazon_listings.reauthorized" : "amazon_listings.connected", "workspace", row.workspace_id, { accountId: saved.rows[0]!.id, region: row.region, marketplaceIds: row.marketplace_ids, operatorApp: true });
   });
-  return { sellerIdHint: maskIdentifier(sellerId) };
+  return { sellerIdHint: maskIdentifier(sellerId), added: !existing };
 }

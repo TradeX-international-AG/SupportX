@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { after, afterEach, describe, it } from "node:test";
-import { amazonClientConfig, getAmazonListingSettings, loadConnection, saveAmazonListingConnection } from "../../packages/services/amazon-listings.ts";
+import { amazonClientConfig, getAmazonListingSettings, loadConnections, saveAmazonListingConnection } from "../../packages/services/amazon-listings.ts";
 import { completeAmazonConsent, continueAmazonConsent, startAmazonConsent } from "../../packages/services/amazon-oauth.ts";
 import type { ServiceError } from "../../packages/services/context.ts";
 import { one } from "../../packages/storage/db.ts";
@@ -78,7 +78,7 @@ describe("Bei Amazon anmelden (App der Installation)", () => {
     // Single use.
     await code(completeAmazonConsent(h.ctx, s.ownerUserId, { code: "spapi-code-1", state, sellingPartnerId: SELLER }, fakeLwa([])), "INVALID_STATE");
 
-    const row = (await loadConnection(h.ctx.db, s.workspaceId))!;
+    const row = (await loadConnections(h.ctx.db, s.workspaceId))[0]!;
     assert.equal(row.operator_app, true);
     assert.equal(row.client_id, null);
     assert.equal(row.seller_id, SELLER);
@@ -91,7 +91,7 @@ describe("Bei Amazon anmelden (App der Installation)", () => {
     assert.equal(client.refreshToken, "Atzr|operator-refresh");
 
     const view = await getAmazonListingSettings(h.ctx, s.owner);
-    assert.ok(view.configured && view.viaOperatorApp && view.clientIdHint === null);
+    assert.ok(view.accounts.length === 1 && view.accounts[0]!.viaOperatorApp && view.accounts[0]!.clientIdHint === null);
     assert.ok(!JSON.stringify(view).includes(OPERATOR.AMAZON_SP_CLIENT_ID));
 
     // Keyset removed from the server: reported, not guessed.
@@ -99,9 +99,9 @@ describe("Bei Amazon anmelden (App der Installation)", () => {
     await code(amazonClientConfig(h.ctx, h.ctx.db, row), "AMAZON_APP_MISSING");
 
     // A self-hoster's own app replaces it; then client ID and secret are required again.
-    await code(saveAmazonListingConnection(h.ctx, s.owner, { refreshToken: "Atzr|own" }), "INVALID");
-    await saveAmazonListingConnection(h.ctx, s.owner, { clientId: "amzn1.application-oa2-client.own", clientSecret: "amzn1.oa2-cs.v1.own", refreshToken: "Atzr|own" });
-    const own = (await loadConnection(h.ctx.db, s.workspaceId))!;
+    await code(saveAmazonListingConnection(h.ctx, s.owner, { accountId: row.id, refreshToken: "Atzr|own" }), "INVALID");
+    await saveAmazonListingConnection(h.ctx, s.owner, { accountId: row.id, clientId: "amzn1.application-oa2-client.own", clientSecret: "amzn1.oa2-cs.v1.own", refreshToken: "Atzr|own" });
+    const own = (await loadConnections(h.ctx.db, s.workspaceId))[0]!;
     assert.equal(own.operator_app, false);
     assert.equal((await amazonClientConfig(h.ctx, h.ctx.db, own)).clientSecret, "amzn1.oa2-cs.v1.own");
   });
@@ -141,13 +141,13 @@ describe("Bei Amazon anmelden (App der Installation)", () => {
     const state = consent.searchParams.get("state")!;
 
     await code(completeAmazonConsent(h.ctx, s.ownerUserId, { code: "bad", state, sellingPartnerId: SELLER }, fakeLwa([], 400)), "AMAZON_ERROR");
-    assert.equal(await loadConnection(h.ctx.db, s.workspaceId), null);
+    assert.equal((await loadConnections(h.ctx.db, s.workspaceId)).length, 0);
 
     await startAmazonConsent(h.ctx, s.owner, { region: "eu", marketplaceIds: [DE] });
     await h.ctx.db.query("UPDATE amazon_oauth_states SET expires_at = now() - interval '1 minute'");
     const again = new URL(await startAmazonConsent(h.ctx, s.owner, { region: "eu", marketplaceIds: [DE] }));
     await h.ctx.db.query("UPDATE amazon_oauth_states SET expires_at = now() - interval '1 minute'");
     await code(completeAmazonConsent(h.ctx, s.ownerUserId, { code: "c", state: again.searchParams.get("state")!, sellingPartnerId: SELLER }, fakeLwa([])), "INVALID_STATE");
-    assert.equal(await loadConnection(h.ctx.db, s.workspaceId), null);
+    assert.equal((await loadConnections(h.ctx.db, s.workspaceId)).length, 0);
   });
 });

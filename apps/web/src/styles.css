@@ -193,6 +193,7 @@ ol.steps li.external .mark { border-style: dashed; }
 .step-body { display: flex; flex-direction: column; gap: 2px; flex: 1; min-width: 0; }
 ol.steps li > button.link { flex: none; font-size: 12px; }
 .facts { border-top: 1px solid var(--line); padding-top: 6px; }
+.amazon-account { border-top: 1px solid var(--line); padding-top: 10px; margin-top: 6px; }
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 @media (max-width: 520px) { .settings { grid-template-columns: 1fr; padding: 12px; } }
 /* Settings fill the window: the outer box scrolls (also in Safari), the grid uses the full width.
