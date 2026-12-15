@@ -108,10 +108,13 @@ describe("checkDraft", () => {
     assert.ok(issues.some((i) => i.code === "UNVERIFIED_LINK"));
     assert.ok(!checkDraft({ ...base, text: "Siehe https://track.example.invalid/T1" }).some((i) => i.code === "UNVERIFIED_LINK"));
   });
-  it("blocks completed refunds or replacements", () => {
+  it("warns (does not block) on completed refunds, replacements or cancellations", () => {
     const issues = checkDraft({ ...base, text: "Wir haben Ihnen 500 Euro erstattet." });
-    assert.ok(hasBlockingIssue(issues));
-    assert.ok(issues.some((i) => i.code === "COMPLETED_ACTION_CLAIM"));
+    assert.ok(!hasBlockingIssue(issues));
+    assert.ok(issues.some((i) => i.code === "COMPLETED_ACTION_CLAIM" && i.severity === "warn"));
+    const storno = checkDraft({ ...base, text: "Wir haben eine Nachforschung in Auftrag gegeben und den Auftrag vorsorglich storniert." });
+    assert.ok(!hasBlockingIssue(storno));
+    assert.ok(storno.some((i) => i.code === "COMPLETED_ACTION_CLAIM" && i.severity === "warn"));
   });
   it("blocks citations of unknown facts", () => {
     assert.ok(checkDraft({ ...base, citedFactIds: ["shipment.9.status"], text: "Guten Tag" }).some((i) => i.code === "UNKNOWN_FACT"));

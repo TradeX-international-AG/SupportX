@@ -68,6 +68,7 @@ const COMPLETED_ACTIONS = [
   /\b(bestellung|auftrag)\s+(\S+\s+){0,3}(storniert|cancelled)\b/i,
   /\b(retoure|rücksendung|retourenlabel|rücksendeetikett)\s+(\S+\s+){0,4}(angelegt|erstellt|gebucht|beigefügt|anbei)\b/i,
 ];
+export const COMPLETED_ACTION_MESSAGE = "Der Text sagt, dass eine Erstattung, Ersatzlieferung, Stornierung oder Retoure erledigt ist. Bitte nur senden, wenn das wirklich passiert ist.";
 const PROMISES = /\b(morgen|übermorgen|garantiert|spätestens|bis (zum|ende)|voraussichtlich (am|bis)|innerhalb (von )?\d+\s*(werk)?tagen|in (\d+|ein|zwei|drei) (werk)?tagen)\b/i;
 
 /**
@@ -105,12 +106,11 @@ export function checkDraft(input: DraftCheckInput): DraftIssue[] {
     issues.push({ severity: "block", code: "DISPATCH_CLAIM_UNSUPPORTED", message: "Der Text spricht von Versand, das ERP enthält aber keine Versandbuchung." });
   }
 
+  // A warning, not a block (Lars 2026-12-15): refunds, cancellations and returns are often
+  // really done (in weclapp, on the marketplace, by hand), which SupportX cannot always see.
+  // The reviewer confirms it once; unattended sending still never happens with a hint.
   if (COMPLETED_ACTIONS.some((pattern) => pattern.test(text))) {
-    issues.push({
-      severity: "block",
-      code: "COMPLETED_ACTION_CLAIM",
-      message: "Der Text stellt eine Erstattung, Ersatzlieferung, Stornierung oder Retourenbuchung als erledigt dar. Solche Aktionen sind in dieser Version nicht angebunden und nicht bestätigt.",
-    });
+    issues.push({ severity: "warn", code: "COMPLETED_ACTION_CLAIM", message: COMPLETED_ACTION_MESSAGE });
   }
   if (PROMISES.test(text)) {
     issues.push({ severity: "warn", code: "DELIVERY_PROMISE", message: "Der Text enthält eine Termin- oder Fristzusage. Bitte prüfen, ob sie belegt ist." });
