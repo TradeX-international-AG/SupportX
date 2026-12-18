@@ -219,7 +219,7 @@ export async function lookupCaseMarketplaceOrder(ctx: AppContext, actor: Actor, 
     if (!result.ok) throw new ServiceError(result.code === "FORBIDDEN" ? 403 : result.code === "NOT_FOUND" ? 404 : result.code === "RATE_LIMIT" ? 429 : 502, result.code, result.message);
     const o = result.order;
     return { ...base, available: true, accounts: await amazonOrderAccounts(ctx, actor), account: response.account, order: {
-      platform: "amazon", orderId: o.orderId, status: o.status, statusLabel: `${o.status} · versendet ${o.shipped}`,
+      platform: "amazon", orderId: o.orderId, status: o.status, statusLabel: o.shipped === "storniert" ? "storniert" : o.shipped === "offen (Pending)" ? "offen (Zahlung ausstehend)" : `versendet ${o.shipped}`,
       createdAt: o.purchaseDate, updatedAt: o.lastUpdateDate,
       fulfillmentChannel: o.fulfillmentChannel === "AFN" ? "FBA" : o.fulfillmentChannel === "MFN" ? "FBM" : o.fulfillmentChannel || "unbekannt",
       earliestShipDate: o.earliestShipDate, latestShipDate: o.latestShipDate, latestDeliveryDate: o.latestDeliveryDate, shipServiceLevel: o.shipServiceLevel,

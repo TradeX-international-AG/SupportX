@@ -30,7 +30,7 @@ export function AmazonOrderCheck({ base, orderId }: { base: string; orderId?: st
       {accounts.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
     </select></label>}
     <button type="button" disabled={busy} onClick={() => void check()}>{busy ? "Fragt Amazon …" : "Bei Amazon prüfen"}</button>
-    {error && <p role="alert">{error}</p>}
-    {result && (result.ok ? <p>Amazon: {result.order.shipped === "storniert" ? "storniert" : `versendet ${result.order.shipped}`} · Versandfrist: {fmtDate(result.order.earliestShipDate)} – {fmtDate(result.order.latestShipDate)}<br /><span className="muted">{accountName} · {orderId} · nur lesend</span></p> : <p role="alert">{result.message}</p>)}
+    {error && <p className="notice bad small" role="alert">{error}</p>}
+    {result && (result.ok ? <p>Amazon: {result.order.shipped === "storniert" ? "storniert" : `versendet ${result.order.shipped}`} · Versandfrist: {fmtDate(result.order.earliestShipDate)} – {fmtDate(result.order.latestShipDate)}<br /><span className="muted">{accountName} · {orderId} · nur lesend</span></p> : <p className="notice bad small" role="alert">{result.message}</p>)}
   </div>;
 }
