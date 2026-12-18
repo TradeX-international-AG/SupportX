@@ -1,3 +1,4 @@
+import { amazonOrderAccounts, amazonOrderStatus } from "../../packages/services/amazon-orders.ts";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { timingSafeEqual } from "node:crypto";
@@ -378,7 +379,7 @@ export async function buildServer(ctx: AppContext, opts: { logger?: boolean; eba
   // "Beim Marktplatz nachsehen": GET only says what can be asked; POST reads the order live (click only).
   app.get("/api/w/:ws/cases/:id/marketplace-order", async (req) => caseMarketplaceOrderInfo(ctx, await actor(req), (req.params as { id: string }).id));
   app.post("/api/w/:ws/cases/:id/marketplace-order", async (req) => {
-    const body = parse(z.object({ orderId: z.string().max(60).optional() }), req.body ?? {});
+    const body = parse(z.object({ orderId: z.string().max(60).optional(), accountId: z.string().uuid().optional() }), req.body ?? {});
     return lookupCaseMarketplaceOrder(ctx, await actor(req), (req.params as { id: string }).id, body);
   });
   // Amazon refund from the case: read the order first, send only with the dialog's confirmation and total.
@@ -677,6 +678,10 @@ export async function buildServer(ctx: AppContext, opts: { logger?: boolean; eba
   });
   app.post("/api/w/:ws/dhl-returns/check", async (req) => checkDhlReturnConnection(ctx, await actor(req)));
   // SendX (#609F): plenty shipping label + mail to the logistics partner. Only a person; the Resend key is never returned.
+  app.get("/api/w/:ws/amazon-orders/accounts", async (req) => amazonOrderAccounts(ctx, await actor(req)));
+  app.post("/api/w/:ws/sendx/amazon-status", async (req) => amazonOrderStatus(ctx, await actor(req), parse(z.object({
+    accountId: z.string().uuid().optional(), orderIds: z.array(z.string().trim().regex(/^\d{3}-\d{7}-\d{7}$/)).min(1).max(50),
+  }), req.body)));
   app.get("/api/w/:ws/sendx", async (req) => sendxOverview(ctx, await actor(req)));
   app.get("/api/w/:ws/sendx/settings", async (req) => getSendxSettings(ctx, await actor(req)));
   app.put("/api/w/:ws/sendx/settings", async (req) => {

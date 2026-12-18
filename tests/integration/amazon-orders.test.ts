@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import { after, afterEach, describe, it } from "node:test";
-import { amazonOrderStatus } from "../../packages/services/amazon-orders.ts";
+import { buildServer } from "../../apps/server/app.ts";
+import { caseMarketplaceOrderInfo, lookupCaseMarketplaceOrder } from "../../packages/services/marketplace-orders.ts";
+import { amazonOrderAccounts, amazonOrderStatus } from "../../packages/services/amazon-orders.ts";
 import { getAmazonListingSettings, saveAmazonListingConnection } from "../../packages/services/amazon-listings.ts";
 import { ServiceError } from "../../packages/services/context.ts";
 import { many } from "../../packages/storage/db.ts";
 import { startFakeAmazon, type FakeAmazon } from "../../packages/testing/fake-amazon.ts";
-import { closeDb, createHarness, seedWorkspace, type Harness } from "./harness.ts";
+import { caseByThread, loadDemoMails, syncAndDrain, closeDb, createHarness, seedWorkspace, type Harness } from "./harness.ts";
 
 const APP = { sellerId: "A1TESTSELLER01", clientId: "amzn1.application-oa2-client.test0000000000000000", clientSecret: "amzn1.oa2-cs.v1.test-secret-value", refreshToken: "Atzr|test-refresh-token-value" };
 const DE = "A1PA6795UKMFR9", ID = "302-0000000-0000001";
@@ -117,5 +119,73 @@ describe("Amazon-Bestellstatus: Konto, Arbeitsbereich und Audit", () => {
     const result = await lookup();
     assert.ok(!result.ok);
     assert.equal(result.code, "WRONG_ACCOUNT");
+  });
+});
+
+
+describe("Amazon-Bestellstatus: Fallansicht und SendX API", () => {
+  it("loads local account choices without Amazon and reads all detail fields only on request", async () => {
+    const { h, s, f, accountId } = await setup();
+    Object.assign(f.orders[0]!, { purchaseDate: "2026-12-17T10:00:00Z", lastUpdateDate: "2026-12-18T10:00:00Z", earliestShipDate: "2026-12-18T12:00:00Z", latestDeliveryDate: "2026-12-22T18:00:00Z", shipServiceLevel: "Standard",
+      items: [{ orderItemId: "i1", sku: "SKU-1", title: "Synthetic item", quantity: 3, quantityShipped: 2, itemPrice: "10.00" }] });
+    loadDemoMails(h.graph);
+    await syncAndDrain(h, s);
+    const c = await caseByThread(h, s, "conv-amazon-wismo");
+    const before = f.requests.length;
+    const info = await caseMarketplaceOrderInfo(h.ctx, s.viewer, c.id);
+    assert.equal(info.available, true);
+    assert.equal(info.accounts?.[0]?.id, accountId);
+    assert.equal((await amazonOrderAccounts(h.ctx, s.viewer))[0]?.id, accountId);
+    assert.equal(f.requests.length, before);
+    const result = await lookupCaseMarketplaceOrder(h.ctx, s.viewer, c.id, { orderId: ID, accountId });
+    assert.equal(result.order?.fulfillmentChannel, "FBM");
+    assert.equal(result.order?.createdAt, f.orders[0]!.purchaseDate);
+    assert.equal(result.order?.updatedAt, f.orders[0]!.lastUpdateDate);
+    assert.equal(result.order?.earliestShipDate, f.orders[0]!.earliestShipDate);
+    assert.equal(result.order?.latestShipDate, f.orders[0]!.latestShipDate);
+    assert.equal(result.order?.latestDeliveryDate, f.orders[0]!.latestDeliveryDate);
+    assert.equal(result.order?.shipServiceLevel, "Standard");
+    assert.equal(result.order?.lines[0]?.sku, "SKU-1");
+    assert.equal(result.order?.lines[0]?.quantity, 3);
+    assert.equal(result.order?.lines[0]?.quantityShipped, 2);
+    assert.doesNotMatch(JSON.stringify(result), /Buyer|Address|OrderTotal|synthetic-buyer|Teststraße/);
+    const other = await seedWorkspace(h, "Andere");
+    const count = f.requests.length;
+    await fails(lookupCaseMarketplaceOrder(h.ctx, other.owner, c.id, { orderId: ID }), "NOT_FOUND");
+    await fails(lookupCaseMarketplaceOrder(h.ctx, { type: "worker", workspaceId: s.workspaceId }, c.id, { orderId: ID }), "FORBIDDEN");
+    assert.equal(f.requests.length, count);
+    for (const [status, code] of [[403, "FORBIDDEN"], [429, "RATE_LIMIT"], [404, "NOT_FOUND"]] as const) {
+      f.orderResponses.push({ status, retryAfter: "999999" });
+      await fails(lookupCaseMarketplaceOrder(h.ctx, s.agent, c.id, { orderId: ID }), code);
+    }
+    f.orders[0]!.marketplaceId = "WRONG";
+    await fails(lookupCaseMarketplaceOrder(h.ctx, s.agent, c.id, { orderId: ID }), "WRONG_ACCOUNT");
+  });
+  it("validates SendX requests, enforces workspace access, and returns per-order failures", async () => {
+    const { h, s, f, accountId } = await setup();
+    const other = await seedWorkspace(h, "Andere");
+    const app = await buildServer(h.ctx);
+    try {
+      const login = await app.inject({ method: "POST", url: "/api/login", headers: { "x-supportx-request": "1" }, payload: { email: s.agentEmail, password: "test-passwort-123" } });
+      assert.equal(login.statusCode, 200);
+      const headers = { cookie: String(login.headers["set-cookie"]).split(";")[0]!, "x-supportx-request": "1" };
+      const url = `/api/w/${s.workspaceId}/sendx/amazon-status`;
+      const before = f.requests.length;
+      const accounts = await app.inject({ method: "GET", url: `/api/w/${s.workspaceId}/amazon-orders/accounts`, headers });
+      assert.equal(accounts.statusCode, 200);
+      assert.deepEqual(accounts.json(), await amazonOrderAccounts(h.ctx, s.agent));
+      assert.equal(f.requests.length, before);
+      assert.equal((await app.inject({ method: "POST", url, headers: { "x-supportx-request": "1" }, payload: { orderIds: [ID] } })).statusCode, 401);
+      for (const orderIds of [[], ["bad"], Array.from({ length: 51 }, () => ID)]) {
+        assert.equal((await app.inject({ method: "POST", url, headers, payload: { orderIds } })).statusCode, 400);
+      }
+      assert.equal((await app.inject({ method: "POST", url: `/api/w/${other.workspaceId}/sendx/amazon-status`, headers, payload: { orderIds: [ID], accountId } })).statusCode, 404);
+      assert.equal(f.requests.length, before);
+      const response = await app.inject({ method: "POST", url, headers, payload: { orderIds: [ID, "302-0000000-9999999"], accountId } });
+      assert.equal(response.statusCode, 200);
+      assert.equal(response.json().results[0].order.shipped, "ja");
+      assert.equal(response.json().results[1].code, "NOT_FOUND");
+      assert.ok(!f.requests.some((r) => r.path.endsWith("/orderItems")), "SendX requests status only");
+    } finally { await app.close(); }
   });
 });

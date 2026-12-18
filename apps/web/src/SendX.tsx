@@ -1,3 +1,4 @@
+import { AmazonOrderCheck } from "./AmazonOrderCheck.tsx";
 import { useCallback, useEffect, useState } from "react";
 import { formatKg } from "../../../packages/core/sendx.ts";
 import { api, ApiError, fmtDate } from "./api.ts";
@@ -172,6 +173,7 @@ export function SendX({ workspaceId, role }: { workspaceId: string; role: "owner
                   <p className="label">Plenty-Auftrag</p>
                   <p><strong>{order.orderId}</strong>{order.salesChannelName ? ` · ${order.salesChannelName}` : ""}{order.status ? ` · Status ${order.status}` : ""}</p>
                   <p className="muted">Versandprofil heute: {order.shippingProfileId ? (order.shippingProfileId === s.shippingProfileId ? profileName : `ID ${order.shippingProfileId}`) : "keins"}</p>
+                  <AmazonOrderCheck key={`${base}:${order.externalOrderId}`} base={base} orderId={order.externalOrderId} />
                   <p className="label">Lieferadresse</p>
                   {order.address ? (
                     <p>{order.address.name1}{order.address.name2 ? <><br />{order.address.name2}</> : null}<br />{order.address.street} {order.address.houseNumber ?? ""}{order.address.addressExtra ? <><br />{order.address.addressExtra}</> : null}<br />{order.address.postalCode} {order.address.city} · {order.address.countryCode}</p>
@@ -295,6 +297,7 @@ export function SendX({ workspaceId, role }: { workspaceId: string; role: "owner
                   <button className="link" onClick={() => { setQuery(r.externalOrderId); void search(r.erpOrderId, r.externalOrderId); }} disabled={!canAct || busy !== null}>
                     <strong>{r.erpOrderId}</strong> · {r.facts.articles ?? r.externalOrderId}
                   </button>
+                  <AmazonOrderCheck key={`${base}:${r.externalOrderId}`} base={base} orderId={r.externalOrderId} />
                   <div className="muted small">{r.carrier === "gel" ? "GEL · " : ""}{STATE[r.state]?.label ?? r.state}{r.state === "done" ? ` · ${MAIL[r.mailState] ?? r.mailState}` : ""} · {fmtDate(r.createdAt)}</div>
                 </li>
               ))}
