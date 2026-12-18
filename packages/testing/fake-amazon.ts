@@ -29,7 +29,13 @@ export interface FakeOrder {
   fulfillmentChannel: "MFN" | "AFN";
   marketplaceId: string;
   currency: string;
-  items: Array<{ orderItemId: string; sku: string; title: string; quantity: number; itemPrice: string; shippingPrice?: string; promotionDiscount?: string }>;
+  purchaseDate?: string;
+  lastUpdateDate?: string;
+  earliestShipDate?: string;
+  latestShipDate?: string;
+  latestDeliveryDate?: string;
+  shipServiceLevel?: string;
+  items: Array<{ orderItemId: string; sku: string; title: string; quantity: number; quantityShipped?: number; itemPrice: string; shippingPrice?: string; promotionDiscount?: string }>;
 }
 
 /**
@@ -45,6 +51,8 @@ export interface FakeAmazon {
   requests: Array<{ method: string; path: string; body?: unknown }>;
   fault: { patch: PatchFault; feed: FeedFault };
   orders: FakeOrder[];
+  orderPageSize: number;
+  orderResponses: Array<{ status: number; retryAfter?: string; rateLimit?: string }>;
   /** Feed documents as uploaded (XML), by feed id. */
   feeds: Array<{ feedId: string; feedType: string; marketplaceIds: string[]; document: string }>;
   close(): Promise<void>;
@@ -52,7 +60,7 @@ export interface FakeAmazon {
 
 export async function startFakeAmazon(opts: { sellerId: string; clientId: string; clientSecret: string; refreshToken: string; listings: FakeListing[]; orders?: FakeOrder[]; port?: number }): Promise<FakeAmazon> {
   const accessToken = "Atza|fake-access";
-  const state: Omit<FakeAmazon, "url" | "tokenUrl" | "close"> = { listings: opts.listings, requests: [], fault: { patch: "none", feed: "none" }, orders: opts.orders ?? [], feeds: [] };
+  const state: Omit<FakeAmazon, "url" | "tokenUrl" | "close"> = { listings: opts.listings, requests: [], fault: { patch: "none", feed: "none" }, orders: opts.orders ?? [], orderPageSize: 100, orderResponses: [], feeds: [] };
   const documents = new Map<string, string>();
   let base = "";
   const send = (res: ServerResponse, status: number, body: unknown) => {
@@ -92,16 +100,46 @@ export async function startFakeAmazon(opts: { sellerId: string; clientId: string
 
     if (url.pathname.startsWith("/orders/v0/") || url.pathname.startsWith("/feeds/2021-06-30/")) {
       if (state.fault.feed === "forbidden") return send(res, 403, { errors: [{ code: "Unauthorized", message: "Access to requested resource is denied." }] });
-      if (url.pathname === "/orders/v0/orders") return send(res, 200, { payload: { Orders: [], CreatedBefore: new Date().toISOString() } });
+      const orderPayload = (order: FakeOrder) => ({
+        AmazonOrderId: order.orderId, OrderStatus: order.status, FulfillmentChannel: order.fulfillmentChannel, MarketplaceId: order.marketplaceId,
+        PurchaseDate: order.purchaseDate, LastUpdateDate: order.lastUpdateDate, EarliestShipDate: order.earliestShipDate,
+        LatestShipDate: order.latestShipDate, LatestDeliveryDate: order.latestDeliveryDate, ShipServiceLevel: order.shipServiceLevel,
+        OrderTotal: { CurrencyCode: order.currency, Amount: "0" },
+        BuyerInfo: { BuyerEmail: "synthetic-buyer@example.invalid" }, ShippingAddress: { Name: "Synthetic Buyer", AddressLine1: "Teststraße 1" },
+      });
+      const page = <T>(values: T[]) => {
+        const offset = Number(url.searchParams.get("NextToken") ?? 0);
+        const end = offset + state.orderPageSize;
+        return { values: values.slice(offset, end), NextToken: end < values.length ? String(end) : undefined };
+      };
+      if (url.pathname.startsWith("/orders/v0/")) {
+        if (req.method !== "GET") return send(res, 405, {});
+        const fault = state.orderResponses.shift();
+        if (fault && fault.status !== 200) {
+          if (fault.retryAfter) res.setHeader("Retry-After", fault.retryAfter);
+          if (fault.rateLimit) res.setHeader("x-amzn-RateLimit-Limit", fault.rateLimit);
+          return send(res, fault.status, { errors: [{ message: "synthetic-buyer@example.invalid" }] });
+        }
+      }
+      if (url.pathname === "/orders/v0/orders") {
+        const ids = url.searchParams.get("AmazonOrderIds")?.split(",");
+        const markets = url.searchParams.get("MarketplaceIds")?.split(",");
+        const statuses = url.searchParams.get("OrderStatuses")?.split(",");
+        const updated = url.searchParams.get("LastUpdatedAfter"), created = url.searchParams.get("CreatedAfter");
+        const p = page(state.orders.filter((o) => (!ids || ids.includes(o.orderId)) && (!markets || markets.includes(o.marketplaceId)) &&
+          (!statuses || statuses.includes(o.status)) && (!updated || (o.lastUpdateDate ?? "") >= updated) && (!created || (o.purchaseDate ?? "") >= created)));
+        return send(res, 200, { payload: { Orders: p.values.map(orderPayload), NextToken: p.NextToken } });
+      }
       const om = /^\/orders\/v0\/orders\/([^/]+)(\/orderItems)?$/.exec(url.pathname);
       if (om) {
         const order = state.orders.find((o) => o.orderId === decodeURIComponent(om[1]!));
         if (!order) return send(res, 404, { errors: [{ code: "NotFound", message: "Order not found" }] });
         const money = (v?: string) => (v === undefined ? undefined : { CurrencyCode: order.currency, Amount: v });
         if (om[2]) {
-          return send(res, 200, { payload: { AmazonOrderId: order.orderId, OrderItems: order.items.map((i) => ({ OrderItemId: i.orderItemId, SellerSKU: i.sku, ASIN: "B0TEST0001", Title: i.title, QuantityOrdered: i.quantity, ItemPrice: money(i.itemPrice), ShippingPrice: money(i.shippingPrice), PromotionDiscount: money(i.promotionDiscount ?? "0.00") })) } });
+          const p = page(order.items);
+          return send(res, 200, { payload: { AmazonOrderId: order.orderId, NextToken: p.NextToken, OrderItems: p.values.map((i) => ({ OrderItemId: i.orderItemId, SellerSKU: i.sku, ASIN: "B0TEST0001", Title: i.title, QuantityOrdered: i.quantity, QuantityShipped: i.quantityShipped, ItemPrice: money(i.itemPrice), ShippingPrice: money(i.shippingPrice), PromotionDiscount: money(i.promotionDiscount ?? "0.00") })) } });
         }
-        return send(res, 200, { payload: { AmazonOrderId: order.orderId, OrderStatus: order.status, FulfillmentChannel: order.fulfillmentChannel, MarketplaceId: order.marketplaceId, OrderTotal: { CurrencyCode: order.currency, Amount: "0" } } });
+        return send(res, 200, { payload: orderPayload(order) });
       }
       if (url.pathname === "/feeds/2021-06-30/documents" && req.method === "POST") {
         const id = `amzn1.tortuga.doc.${documents.size + 1}`;
