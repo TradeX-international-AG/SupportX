@@ -140,6 +140,24 @@ describe("system mails", () => {
     assert.equal(systemMailOf({ from: { address: "kunde@example.invalid" }, subject: "Papier fehlt, Fehler bei der Lieferung", headers: {} }), null);
   });
 
+  it("keeps Amazon buyer messages as requests despite Amazon's bulk headers", () => {
+    const d = categorizeMail(mail({
+      from: { address: "yc4br6n97h2mwzf+abc@marketplace.amazon.de", name: "Auchter" },
+      subject: "Frage zu Produktdetails von Amazon-Kunde Auchter",
+      bodyText: "Du hast eine Nachricht erhalten.\n\nASIN: B0013G3A7A\nNachricht:\n\nIst da alkohol drin\n\nunsubscribe",
+      headers: { "list-unsubscribe": "<https://sellercentral.amazon.de/u>", "feedback-id": "x:amazon" },
+    }));
+    assert.equal(d.category, "support");
+    assert.equal(d.reason, "Käufernachricht über Amazon");
+    // Amazon's copy of our own message still is no request.
+    assert.equal(categorizeMail(mail({ from: { address: "x@marketplace.amazon.de" }, bodyText: "Hier ist eine Kopie der E-Mail, die du an Erika gesendet hast." })).category, "info");
+  });
+
+  it("keeps a buyer's cancellation request from Amazon as a request", () => {
+    assert.equal(categorizeMail(mail({ from: { address: "donotreply@amazon.de" }, subject: "Kunde möchte Bestellung 303-7646303-8568341 stornieren." })).category, "support");
+    assert.equal(categorizeMail(mail({ from: { address: "donotreply@amazon.de" }, subject: "Rückerstattung für Bestellung 303-1 veranlasst" })).category, "system");
+  });
+
   it("lets an operator rule sort as system mail and win over the detection", () => {
     const rules = [
       { matchType: "subject_pattern" as const, pattern: "Neuer Auftrag auf dem DocMorris Marktplatz: *", category: "system" as const },

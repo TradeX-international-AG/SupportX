@@ -1,3 +1,6 @@
+import { isNoReplyAddress } from "../core/category.ts";
+import { PRODUCT_QUESTION_HINT } from "../core/product-question.ts";
+import { productFactsFor } from "./amazon-listings.ts";
 import { createHash } from "node:crypto";
 import type { AiProvider, AllowedFact, CaseRisk, OrderRecord, Proposal, ProposalInput, ReplyAttachment, ReplyDecision, ReplyOutcome, SourcePlatform } from "../core/contracts.ts";
 import { checkTitles } from "../core/title-check.ts";
@@ -102,9 +105,16 @@ export function titleHintsFor(order: OrderRecord | null, latestCustomerText: str
 export async function generateDraft(ctx: AppContext, workspaceId: string, conversationId: string, decision?: ReplyDecision, opts: { rulesOnly?: boolean; auto?: boolean } = {}): Promise<string | null> {
   const conv = await loadConversation(ctx.db, workspaceId, conversationId);
   if (!conv.latest_inbound_message_id) return null;
+  // No automatic reply for a notice from a mailbox nobody reads: it would reach no customer.
+  if (opts.auto || opts.rulesOnly) {
+    const inbound = await one<{ reply_to: Array<{ address: string }>; from_address: string }>(ctx.db, "SELECT reply_to, from_address FROM messages WHERE workspace_id = $1 AND id = $2", [workspaceId, conv.latest_inbound_message_id]);
+    if (inbound && isNoReplyAddress(inbound.reply_to[0]?.address ?? inbound.from_address)) return null;
+  }
   const ws = (await one<WorkspaceRow>(ctx.db, "SELECT reply_signature, reply_tone, default_language, allowed_link_prefixes, ai_enabled, ai_secret_id FROM workspaces WHERE id = $1", [workspaceId]))!;
   const { linkId, order } = await currentOrder(ctx.db, workspaceId, conversationId);
-  const facts = [...(order ? buildOrderFacts(order) : []), ...(await caseCarrierFacts(ctx.db, workspaceId, conversationId))];
+  // Product questions (Amazon names the ASIN): the catalog data the reply may cite.
+  const product = decision === "wrap_up" ? { facts: [], note: null } : await productFactsFor(ctx, workspaceId, conversationId);
+  const facts = [...(order ? buildOrderFacts(order) : []), ...(await caseCarrierFacts(ctx.db, workspaceId, conversationId)), ...product.facts];
   const history = await many<{ direction: "inbound" | "outbound"; body_text: string; received_at: Date; kind: string }>(
     ctx.db,
     "SELECT direction, body_text, received_at, kind FROM messages WHERE workspace_id = $1 AND conversation_id = $2 AND kind IN ('customer','echo','manual_external') ORDER BY received_at DESC LIMIT 8",
@@ -131,6 +141,7 @@ export async function generateDraft(ctx: AppContext, workspaceId: string, conver
       ...titleHintsFor(order, [...history].find((m) => m.direction === "inbound")?.body_text ?? ""),
       ...(order ? weightHints(order) : []),
       ...(photos.images.some((i) => i.data) && order ? goodsValueHints(order) : []),
+      ...(product.facts.length ? [PRODUCT_QUESTION_HINT] : []),
     ],
     customerImages: photos.images,
   };
@@ -142,7 +153,7 @@ export async function generateDraft(ctx: AppContext, workspaceId: string, conver
   let generatedBy = provider.id;
   let model: string | null = provider.model;
   let promptVersion = provider.promptVersion;
-  let providerNote: string | null = photos.note;
+  let providerNote: string | null = [photos.note, product.note].filter(Boolean).join(" ") || null;
   try {
     proposal = await provider.propose(input);
   } catch (error) {
@@ -153,7 +164,7 @@ export async function generateDraft(ctx: AppContext, workspaceId: string, conver
     generatedBy = fallback.id;
     model = fallback.model;
     promptVersion = fallback.promptVersion;
-    providerNote = [photos.note, `KI-Entwurf fehlgeschlagen: ${(error as Error).message}`].filter(Boolean).join(" ");
+    providerNote = [photos.note, product.note, `KI-Entwurf fehlgeschlagen: ${(error as Error).message}`].filter(Boolean).join(" ");
   }
 
   const latestInbound = [...messages].reverse().find((m) => m.direction === "inbound")?.text ?? "";
@@ -562,6 +573,10 @@ export async function sendBlockers(ctx: AppContext, q: Queryable, workspaceId: s
     if (account?.paused) blockers.push("Das Verkäuferkonto ist pausiert.");
   }
   if (conv.latest_inbound_message_id) {
+    const inbound = await one<{ reply_to: Array<{ address: string }>; from_address: string }>(q, "SELECT reply_to, from_address FROM messages WHERE workspace_id = $1 AND id = $2", [workspaceId, conv.latest_inbound_message_id]);
+    if (inbound && isNoReplyAddress(inbound.reply_to[0]?.address ?? inbound.from_address)) {
+      blockers.push("Diese Nachricht kommt von einer Absenderadresse, die niemand liest (z. B. donotreply@amazon.com). Bitte direkt im Marktplatz bearbeiten, z. B. die Stornierung in Seller Central.");
+    }
     const live = await one<{ state: string }>(
       q,
       "SELECT state FROM outbox WHERE workspace_id = $1 AND idempotency_key = $2 AND state NOT IN ('failed','suppressed')",

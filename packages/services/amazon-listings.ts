@@ -1,5 +1,7 @@
 import { AMAZON_MARKETPLACES, amazonMarketplace, maskIdentifier, type AmazonRegion } from "../core/amazon-marketplaces.ts";
-import { AmazonListingsClient, type ListingInfo } from "../connectors/amazon/listings.ts";
+import { AmazonListingsClient, type CatalogItem, type ListingInfo } from "../connectors/amazon/listings.ts";
+import type { AllowedFact } from "../core/contracts.ts";
+import { asinsFromText, buildProductFacts, marketplaceOfRelay } from "../core/product-question.ts";
 import { HttpError } from "../connectors/http.ts";
 import { AmazonRefundsClient } from "../connectors/amazon/refunds.ts";
 import { many, one, withTx, type Queryable } from "../storage/db.ts";
@@ -397,4 +399,40 @@ export async function caseAmazonListingAccess(q: Queryable, workspaceId: string)
   if (rows.length === 0) return null;
   const accounts = rows.map((r) => ({ id: r.id, name: accountName(r), marketplaceIds: r.marketplace_ids, refundsEnabled: r.refunds_enabled }));
   return { marketplaceIds: [...new Set(accounts.flatMap((a) => a.marketplaceIds))], refundsEnabled: accounts.some((a) => a.refundsEnabled), accounts };
+}
+
+/**
+ * Product questions: the Amazon catalog data of the ASINs the buyer names, as facts
+ * for the reply draft. Uses a connected seller account for that marketplace; read only.
+ * Never throws: without access or data the draft just says what is not known.
+ */
+export async function productFactsFor(ctx: AppContext, workspaceId: string, conversationId: string): Promise<{ facts: AllowedFact[]; note: string | null }> {
+  const msg = await one<{ body_text: string; from_address: string; subject: string }>(
+    ctx.db,
+    `SELECT m.body_text, m.from_address, m.subject FROM conversations c JOIN messages m ON m.workspace_id = c.workspace_id AND m.id = c.latest_inbound_message_id
+      WHERE c.workspace_id = $1 AND c.id = $2`,
+    [workspaceId, conversationId],
+  );
+  if (!msg) return { facts: [], note: null };
+  const asins = asinsFromText(`${msg.subject}\n${msg.body_text}`);
+  if (asins.length === 0) return { facts: [], note: null };
+  const marketplaceId = marketplaceOfRelay(msg.from_address) ?? "A1PA6795UKMFR9";
+  const rows = (await loadConnections(ctx.db, workspaceId)).filter((r) => r.marketplace_ids.includes(marketplaceId));
+  if (rows.length === 0) return { facts: [], note: `Artikeldaten zu ${asins.join(", ")} nicht abgerufen: kein Amazon-Konto für ${amazonMarketplace(marketplaceId)?.label ?? marketplaceId} verbunden.` };
+  let lastError = "";
+  for (const row of rows) {
+    try {
+      const client = await clientFor(ctx, ctx.db, row);
+      const items: CatalogItem[] = [];
+      for (const asin of asins) {
+        const item = await client.getCatalogItem(asin, marketplaceId);
+        if (item) items.push(item);
+      }
+      if (items.length === 0) return { facts: [], note: `Amazon kennt ${asins.join(", ")} im Katalog nicht.` };
+      return { facts: buildProductFacts(items, "Amazon-Katalog", new Date().toISOString()), note: null };
+    } catch (error) {
+      lastError = (error as Error).message;
+    }
+  }
+  return { facts: [], note: `Artikeldaten zu ${asins.join(", ")} nicht abrufbar: ${lastError.slice(0, 200)}` };
 }
