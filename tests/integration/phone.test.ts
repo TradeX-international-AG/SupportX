@@ -129,7 +129,7 @@ describe("phone hotline: post-call webhook", () => {
   it("files the call as a case: summary always, spoken text only when chosen; refuses wrong signatures", async () => {
     const { h, s, connectionId } = await setup();
     const raw = event("conv_call_0005");
-    assert.equal((await handlePhoneWebhook(h.ctx, connectionId, raw, sign(raw).replace(/.$/, "0"))).status, 401);
+    assert.equal((await handlePhoneWebhook(h.ctx, connectionId, raw, sign(raw).replace(/.$/, (c) => (c === "0" ? "1" : "0")))).status, 401);
     assert.equal((await handlePhoneWebhook(h.ctx, connectionId, raw, sign(raw, new Date(Date.now() - 3_600_000)))).status, 401);
     assert.equal((await handlePhoneWebhook(h.ctx, connectionId, raw, sign(raw))).status, 200);
     const msg = (await one<{ body_text: string; status: string; subject: string }>(
