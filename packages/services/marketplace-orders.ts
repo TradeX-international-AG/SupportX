@@ -1,3 +1,4 @@
+import { amazonOrderAccounts, amazonOrderStatus } from "./amazon-orders.ts";
 import type { OrderRecord, SourcePlatform } from "../core/contracts.ts";
 import { cleanOrderId, type MarketplaceOrderView } from "../core/marketplace-order.ts";
 import { isMiraklPlatform, PLATFORM_NAMES } from "../core/marketplaces.ts";
@@ -125,6 +126,8 @@ export interface CaseMarketplaceOrder {
   reason?: string;
   /** Order numbers to try, best first: weclapp's marketplace order number, then numbers from the messages. */
   candidates: string[];
+  accounts?: Array<{ id: string; name: string }>;
+  account?: { id: string; name: string };
   order?: MarketplaceOrderView | null;
 }
 
@@ -190,6 +193,10 @@ export async function caseMarketplaceOrderInfo(ctx: AppContext, actor: Actor, co
   const c = await loadCase(ctx.db, ws, conversationId);
   const list = await candidates(ctx.db, ws, conversationId, c);
   const base = { platform: c.source_platform, platformName: PLATFORM_NAMES[c.source_platform] ?? c.source_platform, candidates: list };
+  if (c.source_platform === "amazon") {
+    const accounts = await amazonOrderAccounts(ctx, actor);
+    return { ...base, accounts, available: accounts.length > 0, reason: accounts.length ? undefined : "Kein Amazon-Zugang hinterlegt. Bitte in den Einstellungen unter „Amazon-Konten“ eintragen." };
+  }
   const supported = c.source_platform === "otto" || c.source_platform === "kaufland" || isMiraklPlatform(c.source_platform);
   if (!supported) return { ...base, available: false, reason: `Für ${base.platformName} gibt es in SupportX noch keine Bestell-Schnittstelle.` };
   const connected = c.source_platform === "otto" ? !!(await loadOtto(ctx.db, ws)) : !!(await channelRowFor(ctx.db, ws, c));
@@ -197,7 +204,7 @@ export async function caseMarketplaceOrderInfo(ctx: AppContext, actor: Actor, co
 }
 
 /** Reads one order at the marketplace, on a person's click. */
-export async function lookupCaseMarketplaceOrder(ctx: AppContext, actor: Actor, conversationId: string, input: { orderId?: string }): Promise<CaseMarketplaceOrder> {
+export async function lookupCaseMarketplaceOrder(ctx: AppContext, actor: Actor, conversationId: string, input: { orderId?: string; accountId?: string }): Promise<CaseMarketplaceOrder> {
   requireRole(actor, ["owner", "agent", "viewer"]);
   if (actor.type !== "user") throw new ServiceError(403, "FORBIDDEN", "Nur auf Klick einer Person.");
   const ws = actor.workspaceId;
@@ -206,6 +213,20 @@ export async function lookupCaseMarketplaceOrder(ctx: AppContext, actor: Actor, 
   const base = { platform: c.source_platform, platformName: PLATFORM_NAMES[c.source_platform] ?? c.source_platform, candidates: list };
   const orderId = input.orderId ? cleanOrderId(input.orderId) : list[0] ?? null;
   if (!orderId) throw new ServiceError(400, "INVALID", "Bitte eine gültige Bestellnummer des Marktplatzes eingeben.");
+  if (c.source_platform === "amazon") {
+    const response = await amazonOrderStatus(ctx, actor, { accountId: input.accountId, orderIds: [orderId], includeItems: true });
+    const result = response.results[0]!;
+    if (!result.ok) throw new ServiceError(result.code === "FORBIDDEN" ? 403 : result.code === "NOT_FOUND" ? 404 : result.code === "RATE_LIMIT" ? 429 : 502, result.code, result.message);
+    const o = result.order;
+    return { ...base, available: true, accounts: await amazonOrderAccounts(ctx, actor), account: response.account, order: {
+      platform: "amazon", orderId: o.orderId, status: o.status, statusLabel: o.shipped === "storniert" ? "storniert" : o.shipped === "offen (Pending)" ? "offen (Zahlung ausstehend)" : `versendet ${o.shipped}`,
+      createdAt: o.purchaseDate, updatedAt: o.lastUpdateDate,
+      fulfillmentChannel: o.fulfillmentChannel === "AFN" ? "FBA" : o.fulfillmentChannel === "MFN" ? "FBM" : o.fulfillmentChannel || "unbekannt",
+      earliestShipDate: o.earliestShipDate, latestShipDate: o.latestShipDate, latestDeliveryDate: o.latestDeliveryDate, shipServiceLevel: o.shipServiceLevel,
+      lines: (result.items ?? []).map((i) => ({ title: i.sku ?? i.asin ?? "Position", sku: i.sku, quantity: i.quantityOrdered, quantityShipped: i.quantityShipped, statusLabel: i.quantityShipped === undefined ? "Versandmenge unbekannt" : `${i.quantityShipped} versendet` })),
+      tracking: [], refunds: [], fetchedAt: ctx.now().toISOString(),
+    } };
+  }
   const { lookup, reason } = await lookupFor(ctx, ws, c);
   if (!lookup) return { ...base, available: false, reason };
   try {

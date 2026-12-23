@@ -10,6 +10,7 @@ export interface MarketplaceOrderLine {
   title: string;
   sku?: string;
   quantity?: number;
+  quantityShipped?: number;
   /** Raw status code from the marketplace. */
   status?: string;
   statusLabel: string;
@@ -30,6 +31,12 @@ export interface MarketplaceOrderView {
   status?: string;
   statusLabel: string;
   createdAt?: string;
+  updatedAt?: string;
+  fulfillmentChannel?: string;
+  earliestShipDate?: string;
+  latestShipDate?: string;
+  latestDeliveryDate?: string;
+  shipServiceLevel?: string;
   lines: MarketplaceOrderLine[];
   tracking: Array<{ carrier?: string; number?: string; url?: string }>;
   refunds: MarketplaceOrderRefund[];

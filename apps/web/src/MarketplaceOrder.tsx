@@ -8,20 +8,27 @@ interface Info {
   available: boolean;
   reason?: string;
   candidates: string[];
+  accounts?: Array<{ id: string; name: string }>;
+  account?: { id: string; name: string };
   order?: MarketplaceOrderView | null;
 }
 
 /** Platforms with an order lookup in SupportX; other cases show no card. */
-const LOOKUP_PLATFORMS = new Set(["kaufland", "otto", "shop_apotheke", "douglas", "mediamarkt_saturn", "conrad", "decathlon"]);
+const LOOKUP_PLATFORMS = new Set(["amazon", "kaufland", "otto", "shop_apotheke", "douglas", "mediamarkt_saturn", "conrad", "decathlon"]);
 
 /**
  * Case card "Beim Marktplatz nachsehen": the order as the marketplace itself
  * shows it (status per article, tracking, refunds). Read live only on a click;
  * nothing of it goes into the draft.
  */
-export function MarketplaceOrderCard({ base, caseId, platform, refreshKey }: { base: string; caseId: string; platform: string; refreshKey: string }) {
+export function MarketplaceOrderCard(props: { base: string; caseId: string; platform: string; refreshKey: string }) {
+  return <MarketplaceOrderContent key={`${props.base}:${props.caseId}:${props.platform}:${props.refreshKey}`} {...props} />;
+}
+
+function MarketplaceOrderContent({ base, caseId, platform, refreshKey }: { base: string; caseId: string; platform: string; refreshKey: string }) {
   const [info, setInfo] = useState<Info | null>(null);
   const [orderId, setOrderId] = useState("");
+  const [accountId, setAccountId] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const supported = LOOKUP_PLATFORMS.has(platform);
@@ -36,8 +43,9 @@ export function MarketplaceOrderCard({ base, caseId, platform, refreshKey }: { b
   const name = info?.platformName ?? platform;
   const lookup = async () => {
     setBusy(true); setError(null);
+    if (info) setInfo({ ...info, order: undefined, account: undefined });
     try {
-      setInfo(await api<Info>("POST", `${base}/cases/${caseId}/marketplace-order`, { orderId: orderId.trim() || undefined }));
+      setInfo(await api<Info>("POST", `${base}/cases/${caseId}/marketplace-order`, { orderId: orderId.trim() || undefined, accountId: accountId || undefined }));
     } catch (e) {
       setError((e as Error).message);
     } finally {
@@ -52,9 +60,13 @@ export function MarketplaceOrderCard({ base, caseId, platform, refreshKey }: { b
       {info && !info.available && <p className="small muted">{info.reason}</p>}
       {info?.available && (
         <form className="row wrap" onSubmit={(e) => { e.preventDefault(); void lookup(); }}>
-          <input aria-label="Bestellnummer beim Marktplatz" list={`mp-order-${caseId}`} value={orderId} onChange={(e) => setOrderId(e.target.value)} placeholder="Bestellnummer" spellCheck={false} />
+          {!!info.accounts?.length && <label>Amazon-Konto <select value={accountId} disabled={busy} onChange={(e) => { setAccountId(e.target.value); setInfo({ ...info, order: undefined, account: undefined }); setError(null); }}>
+            <option value="">{info.accounts.length === 1 ? info.accounts[0]!.name : "Bitte Konto wählen"}</option>
+            {info.accounts.length > 1 && info.accounts.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
+          </select></label>}
+          <input disabled={busy} aria-label="Bestellnummer beim Marktplatz" list={`mp-order-${caseId}`} value={orderId} onChange={(e) => { setOrderId(e.target.value); setInfo({ ...info, order: undefined }); setError(null); }} placeholder="Bestellnummer" spellCheck={false} />
           <datalist id={`mp-order-${caseId}`}>{info.candidates.map((c) => <option key={c} value={c} />)}</datalist>
-          <button type="submit" disabled={busy || !orderId.trim()}>{busy ? `Fragt ${name} …` : order === undefined ? "Bestellung abrufen" : "Neu abrufen"}</button>
+          <button type="submit" disabled={busy || !orderId.trim() || ((info.accounts?.length ?? 0) > 1 && !accountId)}>{busy ? `Fragt ${name} …` : order === undefined ? "Bestellung abrufen" : "Neu abrufen"}</button>
         </form>
       )}
       {order === null && <p className="small warn-text">{name} kennt in diesem Konto keine Bestellung mit dieser Nummer.</p>}
@@ -63,6 +75,14 @@ export function MarketplaceOrderCard({ base, caseId, platform, refreshKey }: { b
           <div className="facts">
             <div className="kv"><span>Bestellung</span><code>{order.orderId}</code></div>
             <div className="kv"><span>Status</span><strong>{order.statusLabel}</strong></div>
+            {info?.account && <div className="kv"><span>Amazon-Konto</span><span>{info.account.name}</span></div>}
+            {order.fulfillmentChannel && <div className="kv"><span>Versandart</span><span>{order.fulfillmentChannel}</span></div>}
+            {order.updatedAt && <div className="kv"><span>Zuletzt geändert</span><span>{fmtDate(order.updatedAt)}</span></div>}
+            {order.platform === "amazon" && <>
+              <div className="kv"><span>Versandfrist</span><span>{fmtDate(order.earliestShipDate)} – {fmtDate(order.latestShipDate)}</span></div>
+              <div className="kv"><span>Lieferfrist</span><span>{fmtDate(order.latestDeliveryDate)}</span></div>
+              <div className="kv"><span>Versanddienst (Service-Level)</span><span>{order.shipServiceLevel ?? "unbekannt"}</span></div>
+            </>}
             {order.createdAt && <div className="kv"><span>Bestellt</span><span>{fmtDate(order.createdAt)}</span></div>}
           </div>
           {order.lines.length > 0 && (
