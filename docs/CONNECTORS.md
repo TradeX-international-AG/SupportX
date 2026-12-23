@@ -123,7 +123,7 @@ Optional, separate from the message route above. When a customer is right becaus
 - **Safety:** owner or agent, signed-in person only; the worker, automations and the AI cannot call it. One request per offer at a time (`listing_actions` pending row). Results: *von Amazon angenommen* (ACCEPTED, processing can take minutes), *abgelehnt* (with Amazon's issues), *unklar* (connection dropped after sending: check with "prüfen" before retrying). Every attempt is stored in `listing_actions`, shown in the case card and in the case's Verlauf, and audited (`amazon.offer_close_*`).
 - **Tested:** against the local test double `packages/testing/fake-amazon.ts` only (documented request/response shapes, synthetic data). **No live Amazon account has been connected yet.** Open account tests: role on the real app, authorisation of the seller account, actual effect of `end_at` on a live FBM and an FBA offer, time until the offer is no longer buyable, reopening in Seller Central.
 
-## Amazon orders: live status (0.39.0)
+## Amazon orders: live status (0.40.0)
 
 Read only, on a person's click. Answers "is this Amazon order shipped?" without Seller Central. This is not an order import: weclapp/plentymarkets stay the order source, nothing is stored except the audit entry.
 

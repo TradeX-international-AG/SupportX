@@ -119,6 +119,70 @@ export function parseListing(raw: unknown, marketplaceId: string): ListingInfo {
   };
 }
 
+export const CATALOG_VERSION = "2022-04-01";
+
+export interface CatalogItem {
+  asin: string;
+  marketplaceId: string;
+  itemName?: string;
+  brand?: string;
+  /** Product attributes a buyer may ask about, in Amazon's words, label first. */
+  details: Array<{ key: string; label: string; text: string }>;
+}
+
+/**
+ * Attributes that answer buyer questions about the product itself. Others (prices,
+ * dimensions for shipping, internal codes) are left out on purpose.
+ */
+export const CATALOG_DETAIL_LABELS: ReadonlyArray<readonly [string, string]> = [
+  ["bullet_point", "Produktmerkmale"],
+  ["product_description", "Beschreibung"],
+  ["ingredients", "Zutaten / Inhaltsstoffe"],
+  ["active_ingredients", "Wirkstoffe"],
+  ["allergen_information", "Allergene"],
+  ["directions", "Anwendung"],
+  ["safety_warning", "Warnhinweise"],
+  ["item_form", "Darreichungsform"],
+  ["flavor", "Geschmack"],
+  ["scent", "Duft"],
+  ["item_volume", "Inhalt"],
+  ["net_content_volume", "Inhalt"],
+  ["item_weight", "Gewicht"],
+  ["unit_count", "Menge"],
+  ["number_of_items", "Anzahl"],
+  ["special_feature", "Besonderheiten"],
+  ["diet_type", "Ernährungsweise"],
+  ["material", "Material"],
+  ["age_range_description", "Altersgruppe"],
+  ["country_of_origin", "Herkunftsland"],
+];
+
+function attributeText(values: unknown): string {
+  return arr(values)
+    .map(rec)
+    .map((v) => {
+      const value = str(v.value);
+      const unit = str(v.unit);
+      return value ? (unit ? `${value} ${unit}` : value) : undefined;
+    })
+    .filter((v): v is string => !!v)
+    .join(" | ");
+}
+
+/** Parses a getCatalogItem response for one marketplace. Exported for contract tests. */
+export function parseCatalogItem(raw: unknown, marketplaceId: string): CatalogItem {
+  const body = rec(raw);
+  const summary = rec(arr(body.summaries).find((s) => rec(s).marketplaceId === marketplaceId) ?? arr(body.summaries)[0]);
+  const attributes = rec(body.attributes);
+  const details: CatalogItem["details"] = [];
+  for (const [key, label] of CATALOG_DETAIL_LABELS) {
+    const own = arr(attributes[key]).filter((v) => !rec(v).marketplace_id || rec(v).marketplace_id === marketplaceId);
+    const text = attributeText(own).replace(/\s+/g, " ").trim();
+    if (text) details.push({ key, label, text: text.slice(0, 2000) });
+  }
+  return { asin: str(body.asin) ?? "", marketplaceId, itemName: str(summary.itemName), brand: str(summary.brand) ?? str(summary.brandName), details };
+}
+
 /** A date clearly in the past in every marketplace time zone (yesterday, UTC). */
 export function closingDate(now: Date): string {
   return new Date(now.getTime() - 24 * 3600_000).toISOString().slice(0, 10);
@@ -180,6 +244,25 @@ export class AmazonListingsClient {
         fetchImpl: this.#c.fetchImpl,
       });
       return parseListing(raw, marketplaceId);
+    } catch (error) {
+      if (error instanceof HttpError && error.status === 404) return null;
+      throw explain(error);
+    }
+  }
+
+  /**
+   * Product data of any ASIN as Amazon shows it in the marketplace (Catalog Items API
+   * 2022-04-01, same role "Product Listing"). Read only. Null when Amazon has no such item.
+   */
+  async getCatalogItem(asin: string, marketplaceId: string): Promise<CatalogItem | null> {
+    if (!/^[A-Z0-9]{10}$/.test(asin)) return null;
+    const token = await this.#accessToken();
+    const url = new URL(`/catalog/${CATALOG_VERSION}/items/${encodeURIComponent(asin)}`, this.#api);
+    url.searchParams.set("marketplaceIds", marketplaceId);
+    url.searchParams.set("includedData", "summaries,attributes");
+    try {
+      const raw = await requestJson(url, { method: "GET", headers: { "x-amz-access-token": token, accept: "application/json" }, timeoutMs: this.#timeout, fetchImpl: this.#c.fetchImpl });
+      return parseCatalogItem(raw, marketplaceId);
     } catch (error) {
       if (error instanceof HttpError && error.status === 404) return null;
       throw explain(error);

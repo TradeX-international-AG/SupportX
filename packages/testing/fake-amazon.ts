@@ -167,6 +167,19 @@ export async function startFakeAmazon(opts: { sellerId: string; clientId: string
       if (dm) return send(res, 200, { feedDocumentId: decodeURIComponent(dm[1]!), url: `${base}/s3/${dm[1]}` });
       return send(res, 404, { errors: [{ code: "NotFound", message: "Not found" }] });
     }
+    // Catalog Items API 2022-04-01: any ASIN of the marketplace, built from the listings above.
+    const cat = /^\/catalog\/2022-04-01\/items\/([^/]+)$/.exec(url.pathname);
+    if (cat) {
+      const asin = decodeURIComponent(cat[1]!);
+      const marketplaceId = url.searchParams.get("marketplaceIds") ?? "";
+      const listing = state.listings.find((l) => l.asin === asin && l.marketplaceId === marketplaceId);
+      if (!listing) return send(res, 404, { errors: [{ code: "NOT_FOUND", message: `Requested item '${asin}' not found` }] });
+      return send(res, 200, {
+        asin,
+        summaries: [{ marketplaceId, itemName: listing.itemName, brand: "Testmarke" }],
+        attributes: { bullet_point: [{ value: "Ohne Alkohol", marketplace_id: marketplaceId }], ingredients: [{ value: "Presssaft aus Thymian", marketplace_id: marketplaceId }] },
+      });
+    }
     const m = /^\/listings\/2021-08-01\/items\/([^/]+)(?:\/([^/]+))?$/.exec(url.pathname);
     if (!m) return send(res, 404, { errors: [{ code: "NotFound", message: "Not found" }] });
     const sellerId = decodeURIComponent(m[1]!);

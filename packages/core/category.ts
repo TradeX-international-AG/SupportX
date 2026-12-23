@@ -41,6 +41,11 @@ const PARTNER_SALUTATION = /\b(liebe[rs]? (marketplace-?|marktplatz-?|vertriebs-
 const PROMO_WORDS = /\b(newsletter|webinar|voucher-?aktion\w*|rabattaktion\w*|aktionszeitraum|promotion(s)?|kampagne\w*|campaign\w*|jetzt (für [^.]{0,40})?anmelden|sign up now|register now|black friday|cyber monday|singles day|prime day|sale\b|deals? of the|top brands|in demand on our marketplace|nicht mehr erhalten|vom newsletter abmelden|unsubscribe|abbestellen)\b/i;
 /** Sender accounts that only machines write from. */
 const MACHINE_SENDER = /^(no-?reply|do-?not-?reply|donotreply|notifications?|notify|benachrichtigung(en)?|system|alerts?|monitoring|cron|robot|mailer-daemon|postmaster)([._+-]|$)/i;
+/** A mailbox nobody reads (donotreply@amazon.com): a reply sent there reaches no customer. */
+export function isNoReplyAddress(address: string | null | undefined): boolean {
+  const local = (address ?? "").toLowerCase().split("@")[0] ?? "";
+  return /^(no-?reply|do-?not-?reply|donotreply|mailer-daemon|postmaster)([._+-]|$)/.test(local);
+}
 const CUSTOMER_WORDS = /\b(meine bestellung|meiner bestellung|mein paket|meine lieferung|ich habe (bestellt|gekauft)|wann kommt|nicht (erhalten|angekommen)|retour\w*|rücksend\w*|erstatt\w*|reklamation|beschädigt|falsche[rn]? artikel|my order|my parcel|i ordered|where is my)\b/i;
 
 function domainOf(address: string): string {
@@ -84,8 +89,23 @@ export { SYSTEM_NOTICE_REASON };
 const SYSTEM_SENDERS: ReadonlyArray<{ platform: string; domain: RegExp }> = [
   { platform: "Amazon", domain: /^amazon\.(de|at|fr|it|es|nl|pl|se|ie|com\.be|com\.tr|co\.uk|com)$/ },
 ];
-/** A claim against us (A-bis-z, chargeback) needs a response: it stays a request even from a system sender. */
-const CLAIM_AGAINST_US = /(a-bis-z|a-to-z|garantieantrag|chargeback|rückbuchung)/i;
+/**
+ * A claim against us (A-bis-z, chargeback) or a buyer's cancellation request needs a
+ * response: it stays a request even from a system sender.
+ */
+const CLAIM_AGAINST_US = /(a-bis-z|a-to-z|garantieantrag|chargeback|rückbuchung|möchte (die |seine |ihre )?bestellung [\w-]* ?stornieren|stornierungsanfrage|cancellation request|requested? (to )?cancel)/i;
+
+/**
+ * Amazon relays every buyer message from <id>@marketplace.amazon.<tld>. These mails
+ * carry Amazon's own List-Unsubscribe and Feedback-ID headers, so the newsletter
+ * signals below would file a product question without an order number ("Ist da
+ * Alkohol drin?") as advertising. A buyer wrote it: always a request.
+ */
+const AMAZON_BUYER_RELAY = /^marketplace\.amazon\.[a-z.]+$/;
+export const AMAZON_BUYER_REASON = "Käufernachricht über Amazon";
+export function isAmazonBuyerRelay(address: string): boolean {
+  return AMAZON_BUYER_RELAY.test(domainOf(address.toLowerCase()));
+}
 
 /** Marketplace name when the mail is one of its automatic seller notices, else null. */
 export function systemNoticeOf(input: { from: MessageAddress; subject: string }): string | null {
@@ -128,6 +148,7 @@ export function categorizeMail(input: CategoryInput, rules: ReadonlyArray<Catego
   if (OWN_COPY.test(`${input.subject}\n${input.bodyText.slice(0, 2000)}`)) return { category: "info", source: "auto", reason: OWN_COPY_REASON };
   // Seller notices name an order and words like "Rückerstattung", yet nobody asked anything.
   if (systemNoticeOf(input)) return { category: "system", source: "auto", reason: SYSTEM_NOTICE_REASON };
+  if (isAmazonBuyerRelay(from)) return { category: "support", source: "auto", reason: AMAZON_BUYER_REASON };
   const system = systemMailOf(input);
   if (system) return { category: "system", source: "auto", reason: system };
 
