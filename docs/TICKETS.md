@@ -5,4 +5,5 @@ Neue Tickets oben anfügen, Status hier pflegen.
 
 | # | Ticket | Status | Rest / Anmerkung |
 |---|---|---|---|
+| 762R | DHL-Schlüssel vom Betreiber statt vom Händler | ⏳ | Chat: #762R. Wie bei eBay: `DHL_API_KEY` der Installation, sonst eigener Schlüssel; Retourenlabel braucht dann nur DHL-Login und Empfänger-ID. Lars „Ja“ 24.12.2026. 0.40.0, nur gegen Testdoubles; offen: Schlüssel von Lars, Deploy |
 | 609F | SendX: DHL-Labels per API | ⏳ | Chat: #609F. Neuer Menüpunkt „SendX“: Plenty-Auftrag (Kontra p26911) per Amazon-Nummer suchen, Versandprofil „versichertes Paket“, Paket anlegen, Versand anmelden (offiziell `POST /rest/orders/{id}/shipping/register_shipment`), Label-PDF holen, Mail per Resend an Sperrgutlogistik erst nach Lars’ Klick. Vorarbeit #562O. UX-Entwurf `docs/plans/sendx-609F-ux-entwurf.png`. 07.12.: S1–S3 gebaut (0.36.0, Branch `claude/609F-sendx`), nur gegen Testdoubles getestet. Wartet auf: Lars – plenty-Rechte, Resend-Key eintragen, Schalter, OK für ersten echten Auftrag. |

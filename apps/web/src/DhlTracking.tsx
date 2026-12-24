@@ -3,19 +3,21 @@ import { api, fmtDate } from "./api.ts";
 import { carrierChip, type CarrierTrackingResult, type ParcelTarget } from "../../../packages/core/carrier-tracking.ts";
 
 type Settings =
-  | { configured: false }
-  | { configured: true; keyHint: string; status: string; lastCheckedAt: string | null; lastError: string | null };
+  | { configured: false; operatorKey: boolean }
+  | { configured: true; operatorKey: boolean; useOperatorKey: boolean; keyHint: string | null; status: string; lastCheckedAt: string | null; lastError: string | null };
 
 const TONE: Record<string, string> = { good: "ok", warn: "warn", bad: "bad", neutral: "muted" };
 
 /**
- * Settings card for the DHL Shipment Tracking API key. The stored key is shown
- * only as "••••abcd" and can be replaced after clicking "Ändern".
+ * Settings card for the DHL Shipment Tracking access. When the installation has a
+ * DHL key, the merchant only switches it on; an own key stays possible. A stored own
+ * key is shown only as "••••abcd" and can be replaced after clicking "Ändern".
  */
 export function DhlTrackingCard({ base, owner }: { base: string; owner: boolean }) {
   const [data, setData] = useState<Settings | null>(null);
   const [editing, setEditing] = useState(false);
   const [apiKey, setApiKey] = useState("");
+  const [ownKey, setOwnKey] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const load = useCallback(() => api<Settings>("GET", `${base}/dhl-tracking`).then(setData, (e: Error) => setError(e.message)), [base]);
@@ -27,6 +29,7 @@ export function DhlTrackingCard({ base, owner }: { base: string; owner: boolean 
       setNotice(ok(await fn()));
       setEditing(false);
       setApiKey("");
+      setOwnKey(false);
       await load();
     } catch (e) {
       setError((e as Error).message);
@@ -44,13 +47,13 @@ export function DhlTrackingCard({ base, owner }: { base: string; owner: boolean 
         </div>
         <span className={pill.cls}>{pill.label}</span>
       </div>
-      <p className="muted small">SupportX fragt DHL nach dem Status der Sendungsnummern aus weclapp und der Nummern, die der Kunde schreibt (z. B. bei einer Rücksendung). Abgefragt wird beim Öffnen des Falls und per Klick, nur lesend. Den API-Key gibt es kostenlos im DHL-Entwicklerportal (developer.dhl.com) unter „Apps“ für die API „Shipment Tracking – Unified“.</p>
+      <p className="muted small">SupportX fragt DHL nach dem Status der Sendungsnummern aus weclapp und der Nummern, die der Kunde schreibt (z. B. bei einer Rücksendung). Abgefragt wird beim Öffnen des Falls und per Klick, nur lesend. {data.operatorKey ? "Einen eigenen DHL-Schlüssel brauchst du nicht." : "Den API-Key gibt es kostenlos im DHL-Entwicklerportal (developer.dhl.com) unter „Apps“ für die API „Shipment Tracking – Unified“."}</p>
       {error && <p className="notice bad small">{error}</p>}
       {notice && <p className="notice ok small">{notice}</p>}
       {data.configured && !editing && (
         <>
           <div className="facts">
-            <div className="kv"><span>API-Key</span><code>{data.keyHint}</code></div>
+            <div className="kv"><span>API-Key</span>{data.useOperatorKey ? <span>Zugang dieser Installation</span> : <code>{data.keyHint}</code>}</div>
             {data.lastCheckedAt && <div className="kv"><span>Geprüft</span><span>{fmtDate(data.lastCheckedAt)}</span></div>}
           </div>
           {data.lastError && <p className="notice bad small">{data.lastError}</p>}
@@ -63,15 +66,22 @@ export function DhlTrackingCard({ base, owner }: { base: string; owner: boolean 
           )}
         </>
       )}
-      {owner && (!data.configured || editing) && (
+      {owner && (!data.configured || editing) && data.operatorKey && !ownKey && (
+        <div className="row wrap">
+          {!(data.configured && data.useOperatorKey) && <button className="primary" onClick={() => void run(() => api("PUT", `${base}/dhl-tracking`, { useOperatorKey: true }), () => "Eingeschaltet. Bitte einmal „Verbindung testen“.")}>{data.configured ? "Zugang dieser Installation nutzen" : "Einschalten"}</button>}
+          <button onClick={() => setOwnKey(true)}>Eigenen API-Key nutzen</button>
+          {data.configured && <button onClick={() => setEditing(false)}>Abbrechen</button>}
+        </div>
+      )}
+      {owner && (!data.configured || editing) && (!data.operatorKey || ownKey) && (
         <form className="stack" onSubmit={(e) => { e.preventDefault(); void run(() => api("PUT", `${base}/dhl-tracking`, { apiKey: apiKey.trim() }), () => "Gespeichert. Bitte einmal „Verbindung testen“."); }}>
           <label>API-Key (DHL-Entwicklerportal → Apps → deine App → „Show key“)
-            <input type="password" value={apiKey} onChange={(e) => setApiKey(e.target.value)} autoComplete="off" spellCheck={false} required placeholder={data.configured ? `${data.keyHint} wird ersetzt` : "API-Key, nicht das API-Secret"} />
+            <input type="password" value={apiKey} onChange={(e) => setApiKey(e.target.value)} autoComplete="off" spellCheck={false} required placeholder={data.configured && data.keyHint ? `${data.keyHint} wird ersetzt` : "API-Key, nicht das API-Secret"} />
           </label>
           <p className="muted small">Der Key wird verschlüsselt gespeichert und nie wieder angezeigt. Ein neuer Key hat bei DHL anfangs 250 Abrufe am Tag; mehr gibt es im Portal über „Request upgrade“.</p>
           <div className="row">
             <button type="submit" className="primary">Speichern</button>
-            {data.configured && <button type="button" onClick={() => { setEditing(false); setApiKey(""); }}>Abbrechen</button>}
+            {(data.configured || ownKey) && <button type="button" onClick={() => { setEditing(false); setOwnKey(false); setApiKey(""); }}>Abbrechen</button>}
           </div>
         </form>
       )}

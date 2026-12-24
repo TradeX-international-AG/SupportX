@@ -650,10 +650,10 @@ export async function buildServer(ctx: AppContext, opts: { logger?: boolean; eba
     const body = parse(z.object({ code: z.string().min(1).max(2000), state: z.string().min(1).max(200), sellingPartnerId: z.string().min(1).max(40) }), req.body);
     return completeAmazonConsent(ctx, req.userId!, body);
   });
-  // DHL Shipment Tracking (owner). The key is never returned, only "••••abcd".
+  // DHL Shipment Tracking (owner). An own key is never returned, only "••••abcd"; with DHL_API_KEY set none is needed.
   app.get("/api/w/:ws/dhl-tracking", async (req) => getDhlSettings(ctx, await actor(req)));
   app.put("/api/w/:ws/dhl-tracking", async (req) => {
-    await saveDhlConnection(ctx, await actor(req), parse(z.object({ apiKey: z.string().max(200), apiUrl: z.string().max(300).optional() }), req.body));
+    await saveDhlConnection(ctx, await actor(req), parse(z.object({ apiKey: z.string().max(200).optional(), useOperatorKey: z.boolean().optional(), apiUrl: z.string().max(300).optional() }), req.body));
     return { ok: true };
   });
   app.delete("/api/w/:ws/dhl-tracking", async (req) => {
@@ -665,7 +665,7 @@ export async function buildServer(ctx: AppContext, opts: { logger?: boolean; eba
   app.get("/api/w/:ws/dhl-returns", async (req) => getDhlReturnSettings(ctx, await actor(req)));
   app.put("/api/w/:ws/dhl-returns", async (req) => {
     const body = parse(z.object({
-      user: z.string().max(100).optional(), password: z.string().max(200).optional(), apiKey: z.string().max(200).optional(), useTrackingKey: z.boolean(),
+      user: z.string().max(100).optional(), password: z.string().max(200).optional(), apiKey: z.string().max(200).optional(), useTrackingKey: z.boolean(), useOperatorKey: z.boolean().optional(),
       receiverGermany: z.string().max(40).optional(), receiverOthers: z.string().max(1000).optional(), sandbox: z.boolean().optional(), apiUrl: z.string().max(300).optional(),
     }), req.body);
     await saveDhlReturnConnection(ctx, await actor(req), body);

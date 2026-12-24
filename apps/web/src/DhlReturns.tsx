@@ -2,8 +2,8 @@ import { useCallback, useEffect, useState } from "react";
 import { api, fmtDate } from "./api.ts";
 
 type Settings =
-  | { configured: false; trackingKey: boolean }
-  | { configured: true; trackingKey: boolean; useTrackingKey: boolean; countries: string[]; sandbox: boolean; status: string; lastCheckedAt: string | null; lastError: string | null };
+  | { configured: false; trackingKey: boolean; operatorKey: boolean }
+  | { configured: true; trackingKey: boolean; operatorKey: boolean; useTrackingKey: boolean; useOperatorKey: boolean; countries: string[]; sandbox: boolean; status: string; lastCheckedAt: string | null; lastError: string | null };
 
 /**
  * Settings card for DHL return labels (Parcel DE Returns). Nothing stored is shown
@@ -13,12 +13,12 @@ type Settings =
 export function DhlReturnsCard({ base, owner }: { base: string; owner: boolean }) {
   const [data, setData] = useState<Settings | null>(null);
   const [editing, setEditing] = useState(false);
-  const [form, setForm] = useState({ user: "", password: "", apiKey: "", useTrackingKey: true, receiverGermany: "", receiverOthers: "", sandbox: false });
+  const [form, setForm] = useState({ user: "", password: "", apiKey: "", useOperatorKey: false, useTrackingKey: true, receiverGermany: "", receiverOthers: "", sandbox: false });
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const load = useCallback(() => api<Settings>("GET", `${base}/dhl-returns`).then((d) => {
     setData(d);
-    setForm((f) => ({ ...f, useTrackingKey: d.configured ? d.useTrackingKey : d.trackingKey, sandbox: d.configured ? d.sandbox : false }));
+    setForm((f) => ({ ...f, useOperatorKey: d.configured ? d.useOperatorKey && d.operatorKey : d.operatorKey, useTrackingKey: d.configured ? d.useTrackingKey : d.trackingKey, sandbox: d.configured ? d.sandbox : false }));
   }, (e: Error) => setError(e.message)), [base]);
   useEffect(() => void load(), [load]);
 
@@ -37,6 +37,7 @@ export function DhlReturnsCard({ base, owner }: { base: string; owner: boolean }
   if (!data) return null;
   const connected = data.configured && data.status === "ok";
   const pill = !data.configured ? { cls: "pill muted", label: "Nicht eingerichtet" } : data.status === "error" ? { cls: "pill bad", label: "Fehler" } : connected ? { cls: "pill ok", label: data.sandbox ? "Angebunden (Testsystem)" : "Angebunden" } : { cls: "pill warn", label: "Noch nicht getestet" };
+  const hasOwnKey = data.configured && !data.useTrackingKey && !data.useOperatorKey;
   const keep = data.configured ? "leer lassen = bleibt wie gespeichert" : undefined;
   const set = (k: keyof typeof form) => (e: React.ChangeEvent<HTMLInputElement>) => setForm({ ...form, [k]: e.target.type === "checkbox" ? e.target.checked : e.target.value });
   return (
@@ -55,7 +56,7 @@ export function DhlReturnsCard({ base, owner }: { base: string; owner: boolean }
         <>
           <div className="facts">
             <div className="kv"><span>Geschäftskundenportal</span><span>Benutzer und Passwort gespeichert (verdeckt)</span></div>
-            <div className="kv"><span>API-Key</span><span>{data.useTrackingKey ? "wie beim DHL-Sendungsstatus" : "eigener Key gespeichert (verdeckt)"}</span></div>
+            <div className="kv"><span>API-Key</span><span>{data.useOperatorKey ? "Zugang dieser Installation" : data.useTrackingKey ? "wie beim DHL-Sendungsstatus" : "eigener Key gespeichert (verdeckt)"}</span></div>
             <div className="kv"><span>Retouren aus</span><span>{data.countries.join(", ")}</span></div>
             {data.sandbox && <div className="kv"><span>System</span><span>DHL-Testsystem (Sandbox): Labels sind nicht echt</span></div>}
             {data.lastCheckedAt && <div className="kv"><span>Geprüft</span><span>{fmtDate(data.lastCheckedAt)}</span></div>}
@@ -73,7 +74,7 @@ export function DhlReturnsCard({ base, owner }: { base: string; owner: boolean }
       {owner && (!data.configured || editing) && (
         <form className="stack" onSubmit={(e) => {
           e.preventDefault();
-          void run(() => api("PUT", `${base}/dhl-returns`, { ...form, user: form.user.trim(), apiKey: form.useTrackingKey ? undefined : form.apiKey.trim() }), () => "Gespeichert. Bitte einmal „Verbindung testen“.");
+          void run(() => api("PUT", `${base}/dhl-returns`, { ...form, user: form.user.trim(), apiKey: form.useOperatorKey || form.useTrackingKey ? undefined : form.apiKey.trim() }), () => "Gespeichert. Bitte einmal „Verbindung testen“.");
         }}>
           <label>Benutzer im DHL-Geschäftskundenportal
             <input value={form.user} onChange={set("user")} autoComplete="off" spellCheck={false} required={!data.configured} placeholder={keep} />
@@ -81,10 +82,11 @@ export function DhlReturnsCard({ base, owner }: { base: string; owner: boolean }
           <label>Passwort
             <input type="password" value={form.password} onChange={set("password")} autoComplete="new-password" required={!data.configured} placeholder={keep} />
           </label>
-          <label className="row"><input type="checkbox" checked={form.useTrackingKey} onChange={set("useTrackingKey")} disabled={!data.trackingKey} /> API-Key vom DHL-Sendungsstatus nehmen (die App im DHL-Entwicklerportal braucht dann auch „Parcel DE Returns“)</label>
-          {!form.useTrackingKey && (
+          {data.operatorKey && <label className="row"><input type="checkbox" checked={form.useOperatorKey} onChange={set("useOperatorKey")} /> DHL-Schlüssel dieser Installation nutzen (kein eigener API-Key nötig)</label>}
+          {!form.useOperatorKey && <label className="row"><input type="checkbox" checked={form.useTrackingKey} onChange={set("useTrackingKey")} disabled={!data.trackingKey} /> API-Key vom DHL-Sendungsstatus nehmen (die App im DHL-Entwicklerportal braucht dann auch „Parcel DE Returns“)</label>}
+          {!form.useOperatorKey && !form.useTrackingKey && (
             <label>API-Key (DHL-Entwicklerportal → Apps → App mit „Parcel DE Returns“)
-              <input type="password" value={form.apiKey} onChange={set("apiKey")} autoComplete="off" spellCheck={false} required={!(data.configured && !data.useTrackingKey)} placeholder={data.configured && !data.useTrackingKey ? keep : "API-Key, nicht das API-Secret"} />
+              <input type="password" value={form.apiKey} onChange={set("apiKey")} autoComplete="off" spellCheck={false} required={!hasOwnKey} placeholder={hasOwnKey ? keep : "API-Key, nicht das API-Secret"} />
             </label>
           )}
           <label>Empfänger-ID für Retouren aus Deutschland
@@ -97,7 +99,7 @@ export function DhlReturnsCard({ base, owner }: { base: string; owner: boolean }
           <p className="muted small">Alles wird verschlüsselt gespeichert und nicht wieder angezeigt. {data.configured ? "Leere Felder behalten den gespeicherten Wert; die Empfänger-IDs werden nur zusammen ersetzt." : ""}</p>
           <div className="row">
             <button type="submit" className="primary">Speichern</button>
-            {data.configured && <button type="button" onClick={() => { setEditing(false); reset(); }}>Abbrechen</button>}
+            {data.configured && <button type="button" onClick={() => { setEditing(false); reset(); void load(); }}>Abbrechen</button>}
           </div>
         </form>
       )}

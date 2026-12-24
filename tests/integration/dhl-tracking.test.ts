@@ -147,4 +147,62 @@ describe("DHL-Sendungsstatus im Fall", () => {
     const r = await trackCaseParcels(h.ctx, s.agent, caseId);
     assert.deepEqual(r.parcels.map((p) => p.target.label), ["Lieferung LS-5001, Paket 1", "Lieferung LS-5001, Paket 2", "Lieferung LS-5002"]);
   });
+
+  it("uses the installation's key without storing or showing it, and goes back to an own key", async () => {
+    const { h, dhl, s, caseId } = await setup();
+    const cfg = h.ctx.config as { DHL_API_KEY?: string };
+    try {
+      assert.deepEqual(await getDhlSettings(h.ctx, s.owner), { configured: false, operatorKey: false });
+      await code(saveDhlConnection(h.ctx, s.owner, { useOperatorKey: true, apiUrl: dhl.url }), "INVALID");
+      cfg.DHL_API_KEY = KEY;
+      assert.deepEqual(await getDhlSettings(h.ctx, s.owner), { configured: false, operatorKey: true });
+      assert.equal((await trackCaseParcels(h.ctx, s.agent, caseId)).connected, false, "a person switches it on first");
+      assert.equal(dhl.requests.length, 0);
+      await code(saveDhlConnection(h.ctx, s.agent, { useOperatorKey: true, apiUrl: dhl.url }), "FORBIDDEN");
+
+      // From an own key to the installation's: the own one is deleted.
+      await saveDhlConnection(h.ctx, s.owner, { apiKey: "WrongKey00000000000000000000000x", apiUrl: dhl.url });
+      await saveDhlConnection(h.ctx, s.owner, { useOperatorKey: true, apiUrl: dhl.url });
+      assert.equal((await many(h.ctx.db, "SELECT 1 FROM secrets WHERE purpose = 'dhl_tracking'")).length, 0);
+      const row = await one(h.ctx.db, "SELECT * FROM dhl_tracking_connections WHERE workspace_id = $1", [s.workspaceId]);
+      const audits = await many(h.ctx.db, "SELECT * FROM audit_events WHERE workspace_id = $1", [s.workspaceId]);
+      for (const x of [row, audits, await getDhlSettings(h.ctx, s.owner)]) assert.ok(!JSON.stringify(x).includes(KEY), "nothing of the key is stored or shown");
+      assert.equal((await checkDhlConnection(h.ctx, s.owner)).ok, true);
+      const r = await trackCaseParcels(h.ctx, s.agent, caseId);
+      assert.equal(r.parcels[0]!.result!.statusCode, "delivered");
+
+      // Another workspace has to switch it on itself.
+      const other = await seedWorkspace(h, "Anderer Händler");
+      assert.equal((await getDhlSettings(h.ctx, other.owner)).configured, false);
+
+      cfg.DHL_API_KEY = "WrongKey00000000000000000000000x";
+      const refused = await checkDhlConnection(h.ctx, s.owner);
+      assert.equal(refused.ok, false);
+      assert.match(refused.detail, /Betreiber fragen/);
+
+      await h.ctx.db.query("DELETE FROM parcel_tracking WHERE workspace_id = $1 AND tracking_number = $2", [s.workspaceId, P2]);
+      const failed = await trackCaseParcels(h.ctx, s.agent, caseId);
+      assert.match(failed.parcels[1]!.result!.error ?? "", /Betreiber fragen/);
+      assert.equal((await getDhlSettings(h.ctx, s.owner) as { status: string }).status, "error");
+
+      // Key taken away: answers stay, no call, the settings say why.
+      cfg.DHL_API_KEY = undefined;
+      const calls = dhl.requests.length;
+      const gone = await trackCaseParcels(h.ctx, s.agent, caseId, { force: true });
+      assert.equal(gone.connected, false);
+      assert.equal(gone.parcels[0]!.result!.statusCode, "delivered");
+      assert.equal(dhl.requests.length, calls);
+      const view = await getDhlSettings(h.ctx, s.owner);
+      assert.ok(view.configured && view.status === "error" && /DHL_API_KEY/.test(view.lastError ?? ""));
+
+      await saveDhlConnection(h.ctx, s.owner, { apiKey: KEY, apiUrl: dhl.url });
+      assert.equal((await checkDhlConnection(h.ctx, s.owner)).ok, true);
+      cfg.DHL_API_KEY = KEY;
+      await saveDhlConnection(h.ctx, s.owner, { useOperatorKey: true, apiUrl: dhl.url });
+      await deleteDhlConnection(h.ctx, s.owner);
+      assert.equal((await getDhlSettings(h.ctx, s.owner)).configured, false);
+    } finally {
+      cfg.DHL_API_KEY = undefined;
+    }
+  });
 });

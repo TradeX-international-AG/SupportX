@@ -2,6 +2,7 @@ import { carrierFacts, needsFetch, parcelTargets, type CarrierTrackingResult, ty
 import type { AllowedFact, OrderRecord } from "../core/contracts.ts";
 import { DhlTrackingClient } from "../connectors/dhl/tracking.ts";
 import { HttpError } from "../connectors/http.ts";
+import { operatorDhlKey } from "../storage/config.ts";
 import { many, one, withTx, type Queryable } from "../storage/db.ts";
 import { audit } from "./audit.ts";
 import { requireRole, ServiceError, type Actor, type AppContext } from "./context.ts";
@@ -15,8 +16,11 @@ import { requireRole, ServiceError, type Actor, type AppContext } from "./contex
 
 interface ConnectionRow {
   workspace_id: string;
-  secret_id: string;
-  key_hint: string;
+  /** Null with operator_key. */
+  secret_id: string | null;
+  key_hint: string | null;
+  /** Uses the installation's key (DHL_API_KEY); nothing of it is stored here. */
+  operator_key: boolean;
   api_url: string | null;
   status: string;
   last_checked_at: Date | null;
@@ -27,8 +31,19 @@ async function loadConnection(q: Queryable, workspaceId: string): Promise<Connec
   return one<ConnectionRow>(q, "SELECT * FROM dhl_tracking_connections WHERE workspace_id = $1", [workspaceId]);
 }
 
+export const DHL_OPERATOR_KEY_MISSING = "Der DHL-Zugang dieser Installation fehlt (DHL_API_KEY). Bitte den Betreiber fragen oder einen eigenen API-Key eintragen.";
+const DHL_OPERATOR_KEY_REFUSED = "DHL lehnt den Zugang dieser Installation ab. Bitte den Betreiber fragen.";
+
+/** API key of the workspace's tracking access: the installation's or its own. Null when not set up or the installation's key is gone. */
+export async function dhlTrackingKey(ctx: AppContext, q: Queryable, workspaceId: string): Promise<string | null> {
+  const row = await loadConnection(q, workspaceId);
+  if (!row) return null;
+  return row.operator_key ? operatorDhlKey(ctx.config) : ctx.secrets.read(q, workspaceId, row.secret_id!);
+}
+
 async function clientFor(ctx: AppContext, q: Queryable, row: ConnectionRow): Promise<DhlTrackingClient> {
-  const apiKey = await ctx.secrets.read(q, row.workspace_id, row.secret_id);
+  const apiKey = await dhlTrackingKey(ctx, q, row.workspace_id);
+  if (!apiKey) throw new ServiceError(409, "NOT_CONNECTED", DHL_OPERATOR_KEY_MISSING);
   try {
     return new DhlTrackingClient({ apiKey, apiUrl: row.api_url ?? undefined, allowTestEndpoints: ctx.config.ALLOW_TEST_ENDPOINTS });
   } catch (error) {
@@ -40,16 +55,23 @@ function keyHint(key: string): string {
   return `••••${key.slice(-4)}`;
 }
 
-/** Settings view: the key only as "••••abcd". */
+/** Settings view: an own key only as "••••abcd", the installation's key not at all. */
 export async function getDhlSettings(ctx: AppContext, actor: Actor) {
   const row = await loadConnection(ctx.db, actor.workspaceId);
-  if (!row) return { configured: false as const };
-  return { configured: true as const, keyHint: row.key_hint, status: row.status, lastCheckedAt: row.last_checked_at, lastError: row.last_error };
+  const operatorKey = operatorDhlKey(ctx.config) !== null;
+  if (!row) return { configured: false as const, operatorKey };
+  const missing = row.operator_key && !operatorKey;
+  return {
+    configured: true as const, operatorKey, useOperatorKey: row.operator_key, keyHint: row.key_hint,
+    status: missing ? "error" : row.status, lastCheckedAt: row.last_checked_at, lastError: missing ? DHL_OPERATOR_KEY_MISSING : row.last_error,
+  };
 }
 
-export async function saveDhlConnection(ctx: AppContext, actor: Actor, input: { apiKey?: string; apiUrl?: string }): Promise<void> {
+export async function saveDhlConnection(ctx: AppContext, actor: Actor, input: { apiKey?: string; useOperatorKey?: boolean; apiUrl?: string }): Promise<void> {
   requireRole(actor, ["owner"]);
-  const apiKey = input.apiKey?.trim();
+  const operator = input.useOperatorKey === true;
+  const apiKey = operator ? operatorDhlKey(ctx.config) : input.apiKey?.trim();
+  if (operator && !apiKey) throw new ServiceError(400, "INVALID", "Für diese Installation ist kein DHL-Zugang hinterlegt. Bitte einen eigenen API-Key eintragen.");
   if (!apiKey) throw new ServiceError(400, "INVALID", "Bitte den DHL-API-Key eintragen.");
   const apiUrl = input.apiUrl?.trim() || null;
   try {
@@ -60,15 +82,15 @@ export async function saveDhlConnection(ctx: AppContext, actor: Actor, input: { 
   }
   await withTx(ctx.db, async (tx) => {
     const existing = await loadConnection(tx, actor.workspaceId);
-    const secretId = await ctx.secrets.store(tx, actor.workspaceId, "dhl_tracking", apiKey);
+    const secretId = operator ? null : await ctx.secrets.store(tx, actor.workspaceId, "dhl_tracking", apiKey);
     await tx.query(
-      `INSERT INTO dhl_tracking_connections (workspace_id, secret_id, key_hint, api_url) VALUES ($1, $2, $3, $4)
-       ON CONFLICT (workspace_id) DO UPDATE SET secret_id = EXCLUDED.secret_id, key_hint = EXCLUDED.key_hint, api_url = EXCLUDED.api_url,
+      `INSERT INTO dhl_tracking_connections (workspace_id, secret_id, key_hint, api_url, operator_key) VALUES ($1, $2, $3, $4, $5)
+       ON CONFLICT (workspace_id) DO UPDATE SET secret_id = EXCLUDED.secret_id, key_hint = EXCLUDED.key_hint, api_url = EXCLUDED.api_url, operator_key = EXCLUDED.operator_key,
          status = 'configured', last_error = NULL, last_checked_at = NULL, updated_at = now()`,
-      [actor.workspaceId, secretId, keyHint(apiKey), apiUrl],
+      [actor.workspaceId, secretId, operator ? null : keyHint(apiKey), apiUrl, operator],
     );
-    if (existing) await tx.query("DELETE FROM secrets WHERE workspace_id = $1 AND id = $2", [actor.workspaceId, existing.secret_id]);
-    await audit(tx, actor, existing ? "dhl_tracking.changed" : "dhl_tracking.connected", "workspace", actor.workspaceId);
+    if (existing?.secret_id) await tx.query("DELETE FROM secrets WHERE workspace_id = $1 AND id = $2", [actor.workspaceId, existing.secret_id]);
+    await audit(tx, actor, existing ? "dhl_tracking.changed" : "dhl_tracking.connected", "workspace", actor.workspaceId, { operatorKey: operator });
   });
 }
 
@@ -78,7 +100,7 @@ export async function deleteDhlConnection(ctx: AppContext, actor: Actor): Promis
     const row = await loadConnection(tx, actor.workspaceId);
     if (!row) throw new ServiceError(404, "NOT_FOUND", "Kein DHL-Zugang hinterlegt.");
     await tx.query("DELETE FROM dhl_tracking_connections WHERE workspace_id = $1", [actor.workspaceId]);
-    await tx.query("DELETE FROM secrets WHERE workspace_id = $1 AND id = $2", [actor.workspaceId, row.secret_id]);
+    if (row.secret_id) await tx.query("DELETE FROM secrets WHERE workspace_id = $1 AND id = $2", [actor.workspaceId, row.secret_id]);
     await audit(tx, actor, "dhl_tracking.removed", "workspace", actor.workspaceId);
   });
 }
@@ -87,7 +109,8 @@ export async function checkDhlConnection(ctx: AppContext, actor: Actor): Promise
   requireRole(actor, ["owner"]);
   const row = await loadConnection(ctx.db, actor.workspaceId);
   if (!row) throw new ServiceError(404, "NOT_FOUND", "Kein DHL-Zugang hinterlegt.");
-  const result = await (await clientFor(ctx, ctx.db, row)).checkAccess();
+  let result = await (await clientFor(ctx, ctx.db, row)).checkAccess();
+  if (!result.ok && row.operator_key && /lehnt den API-Key ab/.test(result.detail)) result = { ok: false, detail: DHL_OPERATOR_KEY_REFUSED };
   await ctx.db.query("UPDATE dhl_tracking_connections SET status = $2, last_error = $3, last_checked_at = now() WHERE workspace_id = $1", [actor.workspaceId, result.ok ? "ok" : "error", result.ok ? null : result.detail]);
   return result;
 }
@@ -141,7 +164,9 @@ export async function trackCaseParcels(ctx: AppContext, actor: Actor, conversati
  * Also used by the phone hotline for a verified caller (never with force).
  */
 export async function trackParcels(ctx: AppContext, ws: string, targets: ReadonlyArray<ParcelTarget>, opts: { force?: boolean } = {}): Promise<CaseParcelTracking> {
-  const row = await loadConnection(ctx.db, ws);
+  const saved = await loadConnection(ctx.db, ws);
+  // The installation's key was taken away: like not set up, stored answers stay visible.
+  const row = saved?.operator_key && !operatorDhlKey(ctx.config) ? null : saved;
   const stored = await storedResults(ctx.db, ws, targets.map((t) => t.trackingNumber));
   if (!row || targets.length === 0) return { connected: !!row, parcels: targets.map((target) => ({ target, result: stored.get(target.trackingNumber) })) };
 
@@ -160,7 +185,7 @@ export async function trackParcels(ctx: AppContext, ws: string, targets: Readonl
           break;
         }
         const previous = stored.get(t.trackingNumber);
-        const message = error instanceof HttpError && (error.status === 401 || error.status === 403) ? "DHL lehnt den API-Key ab. Bitte in den Einstellungen unter „DHL-Sendungsstatus“ prüfen." : (error as Error).message;
+        const message = error instanceof HttpError && (error.status === 401 || error.status === 403) ? row.operator_key ? DHL_OPERATOR_KEY_REFUSED : "DHL lehnt den API-Key ab. Bitte in den Einstellungen unter „DHL-Sendungsstatus“ prüfen." : (error as Error).message;
         // Keep the last real answer visible; only remember that this round failed.
         result = previous && previous.state !== "error" ? { ...previous, error: message } : { carrier: "dhl", trackingNumber: t.trackingNumber, state: "error", events: [], error: message, fetchedAt: now.toISOString() };
         if (error instanceof HttpError && (error.status === 401 || error.status === 403)) {

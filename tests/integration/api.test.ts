@@ -35,6 +35,28 @@ describe("HTTP API: authentication, CSRF and workspace isolation", () => {
     await closeDb();
   });
 
+  it("DHL access: takes the installation's key by flag, refuses an empty body and never returns the key", async () => {
+    const cfg = h.ctx.config as { DHL_API_KEY?: string };
+    const login = await app.inject({ method: "POST", url: "/api/login", headers: { "x-supportx-request": "1" }, payload: { email: a.agentEmail.replace(/^agent@/, "owner@"), password: "test-passwort-123" } });
+    const headers = { cookie: String(login.headers["set-cookie"]).split(";")[0]!, "x-supportx-request": "1" };
+    const url = `/api/w/${a.workspaceId}/dhl-tracking`;
+    try {
+      cfg.DHL_API_KEY = "SyntheticOperatorKey000000000001";
+      assert.equal((await app.inject({ method: "PUT", url, headers, payload: {} })).statusCode, 400);
+      assert.equal((await app.inject({ method: "PUT", url, headers, payload: { useOperatorKey: true } })).statusCode, 200);
+      const returns = await app.inject({ method: "PUT", url: `/api/w/${a.workspaceId}/dhl-returns`, headers, payload: { user: "u", password: "p", useOperatorKey: true, useTrackingKey: false, receiverGermany: "deu" } });
+      assert.equal(returns.statusCode, 200);
+      for (const path of ["dhl-tracking", "dhl-returns"]) {
+        const view = await app.inject({ method: "GET", url: `/api/w/${a.workspaceId}/${path}`, headers });
+        assert.equal(view.json().useOperatorKey, true);
+        assert.ok(!view.body.includes("SyntheticOperatorKey"));
+      }
+      assert.equal((await app.inject({ method: "PUT", url: `/api/w/${b.workspaceId}/dhl-tracking`, headers, payload: { useOperatorKey: true } })).statusCode, 404);
+    } finally {
+      cfg.DHL_API_KEY = undefined;
+    }
+  });
+
   it("requires a session", async () => {
     const res = await app.inject({ method: "GET", url: `/api/w/${a.workspaceId}/cases` });
     assert.equal(res.statusCode, 401);

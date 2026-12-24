@@ -2,10 +2,12 @@ import type { OrderRecord } from "../core/contracts.ts";
 import { checkReturnAddress, EU_COUNTRIES, parseReceiverIds, receiverCountries, type ReturnAddress } from "../core/return-label.ts";
 import { DhlReturnsClient, dhlReturnsAuthHint, type DhlReturnLabel } from "../connectors/dhl/returns.ts";
 import { HttpError } from "../connectors/http.ts";
+import { operatorDhlKey } from "../storage/config.ts";
 import { many, one, withTx, type Queryable } from "../storage/db.ts";
 import { audit } from "./audit.ts";
 import { loadErpConnection, orderProviderFor, type ChannelKind } from "./connections.ts";
 import { requireRole, ServiceError, type Actor, type AppContext } from "./context.ts";
+import { DHL_OPERATOR_KEY_MISSING, dhlTrackingKey } from "./dhl-tracking.ts";
 import { attachStoredCaseFiles, lockCaseForFiles, REPLY_FILES, storeCaseFile, type CaseFileInfo } from "./documents.ts";
 
 /**
@@ -22,6 +24,8 @@ interface ConnectionRow {
   workspace_id: string;
   secret_id: string;
   use_tracking_key: boolean;
+  /** Uses the installation's key (DHL_API_KEY); nothing of it is stored here. */
+  operator_key: boolean;
   receiver_ids: Record<string, string>;
   sandbox: boolean;
   api_url: string | null;
@@ -45,14 +49,10 @@ async function readAccess(ctx: AppContext, q: Queryable, row: ConnectionRow): Pr
   return JSON.parse(await ctx.secrets.read(q, row.workspace_id, row.secret_id)) as StoredAccess;
 }
 
-async function trackingKey(ctx: AppContext, q: Queryable, workspaceId: string): Promise<string | null> {
-  const t = await one<{ secret_id: string }>(q, "SELECT secret_id FROM dhl_tracking_connections WHERE workspace_id = $1", [workspaceId]);
-  return t ? ctx.secrets.read(q, workspaceId, t.secret_id) : null;
-}
-
 async function clientFor(ctx: AppContext, q: Queryable, row: ConnectionRow): Promise<DhlReturnsClient> {
   const access = await readAccess(ctx, q, row);
-  const apiKey = row.use_tracking_key ? await trackingKey(ctx, q, row.workspace_id) : access.apiKey;
+  const apiKey = row.operator_key ? operatorDhlKey(ctx.config) : row.use_tracking_key ? await dhlTrackingKey(ctx, q, row.workspace_id) : access.apiKey;
+  if (!apiKey && (await operatorKeyMissing(ctx, q, row))) throw new ServiceError(409, "NOT_CONNECTED", DHL_OPERATOR_KEY_MISSING);
   if (!apiKey) throw new ServiceError(409, "NOT_CONNECTED", "Für das DHL-Retourenlabel fehlt der API-Key: Beim DHL-Sendungsstatus ist keiner mehr hinterlegt. Bitte unter Einstellungen → DHL-Retourenlabel einen eigenen eintragen.");
   try {
     return new DhlReturnsClient({ apiKey, user: access.user, password: access.password, sandbox: row.sandbox, apiUrl: row.api_url ?? undefined, allowTestEndpoints: ctx.config.ALLOW_TEST_ENDPOINTS });
@@ -61,27 +61,41 @@ async function clientFor(ctx: AppContext, q: Queryable, row: ConnectionRow): Pro
   }
 }
 
+/** The access relies on the installation's key (directly or through the tracking access), and that key is gone. */
+async function operatorKeyMissing(ctx: AppContext, q: Queryable, row: ConnectionRow): Promise<boolean> {
+  if (operatorDhlKey(ctx.config)) return false;
+  if (row.operator_key) return true;
+  return row.use_tracking_key && !!(await one(q, "SELECT 1 FROM dhl_tracking_connections WHERE workspace_id = $1 AND operator_key", [row.workspace_id]));
+}
+
 // ---------------------------------------------------------------------------
 // Settings
 
 export type DhlReturnSettings =
-  | { configured: false; trackingKey: boolean }
-  | { configured: true; trackingKey: boolean; useTrackingKey: boolean; countries: string[]; sandbox: boolean; status: string; lastCheckedAt: Date | null; lastError: string | null };
+  | { configured: false; trackingKey: boolean; operatorKey: boolean }
+  | { configured: true; trackingKey: boolean; operatorKey: boolean; useTrackingKey: boolean; useOperatorKey: boolean; countries: string[]; sandbox: boolean; status: string; lastCheckedAt: Date | null; lastError: string | null };
 
 /** Settings view: no user, password, key or receiver ID, only what is set up. */
 export async function getDhlReturnSettings(ctx: AppContext, actor: Actor): Promise<DhlReturnSettings> {
   const row = await loadConnection(ctx.db, actor.workspaceId);
   const hasTrackingKey = !!(await one(ctx.db, "SELECT 1 FROM dhl_tracking_connections WHERE workspace_id = $1", [actor.workspaceId]));
-  if (!row) return { configured: false, trackingKey: hasTrackingKey };
-  return { configured: true, trackingKey: hasTrackingKey, useTrackingKey: row.use_tracking_key, countries: receiverCountries(row.receiver_ids), sandbox: row.sandbox, status: row.status, lastCheckedAt: row.last_checked_at, lastError: row.last_error };
+  const operatorKey = operatorDhlKey(ctx.config) !== null;
+  if (!row) return { configured: false, trackingKey: hasTrackingKey, operatorKey };
+  const missing = await operatorKeyMissing(ctx, ctx.db, row);
+  return {
+    configured: true, trackingKey: hasTrackingKey, operatorKey, useTrackingKey: row.use_tracking_key, useOperatorKey: row.operator_key, countries: receiverCountries(row.receiver_ids), sandbox: row.sandbox,
+    status: missing ? "error" : row.status, lastCheckedAt: row.last_checked_at, lastError: missing ? DHL_OPERATOR_KEY_MISSING : row.last_error,
+  };
 }
 
 export interface DhlReturnInput {
   /** Business customer portal user; empty on a change = keep. */
   user?: string;
   password?: string;
-  /** Own API key; ignored with useTrackingKey. Empty on a change = keep. */
+  /** Own API key; ignored with useOperatorKey or useTrackingKey. Empty on a change = keep. */
   apiKey?: string;
+  /** Key of the installation (DHL_API_KEY); wins over useTrackingKey. */
+  useOperatorKey?: boolean;
   useTrackingKey: boolean;
   /** Receiver ID for Germany; empty on a change (with receiverOthers empty) = keep. */
   receiverGermany?: string;
@@ -99,9 +113,12 @@ export async function saveDhlReturnConnection(ctx: AppContext, actor: Actor, inp
   const password = input.password || before?.password;
   if (!user) throw new ServiceError(400, "INVALID", "Bitte den Benutzernamen des DHL-Geschäftskundenportals eintragen.");
   if (!password) throw new ServiceError(400, "INVALID", "Bitte das Passwort des DHL-Geschäftskundenportals eintragen.");
-  const ownKey = input.useTrackingKey ? undefined : input.apiKey?.trim() || before?.apiKey;
-  const key = input.useTrackingKey ? await trackingKey(ctx, ctx.db, actor.workspaceId) : ownKey;
-  if (!key) throw new ServiceError(400, "INVALID", input.useTrackingKey ? "Beim DHL-Sendungsstatus ist noch kein API-Key hinterlegt. Bitte dort eintragen oder hier einen eigenen API-Key angeben." : "Bitte den DHL-API-Key eintragen (DHL-Entwicklerportal, App mit „Parcel DE Returns“).");
+  const useOperatorKey = input.useOperatorKey === true;
+  const useTrackingKey = !useOperatorKey && input.useTrackingKey;
+  const ownKey = useOperatorKey || useTrackingKey ? undefined : input.apiKey?.trim() || before?.apiKey;
+  const key = useOperatorKey ? operatorDhlKey(ctx.config) : useTrackingKey ? await dhlTrackingKey(ctx, ctx.db, actor.workspaceId) : ownKey;
+  if (!key && useOperatorKey) throw new ServiceError(400, "INVALID", "Für diese Installation ist kein DHL-Zugang hinterlegt. Bitte einen eigenen API-Key eintragen.");
+  if (!key) throw new ServiceError(400, "INVALID", useTrackingKey ? "Beim DHL-Sendungsstatus ist noch kein API-Key hinterlegt. Bitte dort eintragen oder hier einen eigenen API-Key angeben." : "Bitte den DHL-API-Key eintragen (DHL-Entwicklerportal, App mit „Parcel DE Returns“).");
   let receiverIds: Record<string, string>;
   if (!input.receiverGermany?.trim() && !input.receiverOthers?.trim() && existing) receiverIds = existing.receiver_ids;
   else {
@@ -121,13 +138,13 @@ export async function saveDhlReturnConnection(ctx: AppContext, actor: Actor, inp
   await withTx(ctx.db, async (tx) => {
     const secretId = await ctx.secrets.store(tx, actor.workspaceId, "dhl_returns", JSON.stringify(access));
     await tx.query(
-      `INSERT INTO dhl_return_connections (workspace_id, secret_id, use_tracking_key, receiver_ids, sandbox, api_url) VALUES ($1, $2, $3, $4, $5, $6)
+      `INSERT INTO dhl_return_connections (workspace_id, secret_id, use_tracking_key, receiver_ids, sandbox, api_url, operator_key) VALUES ($1, $2, $3, $4, $5, $6, $7)
        ON CONFLICT (workspace_id) DO UPDATE SET secret_id = EXCLUDED.secret_id, use_tracking_key = EXCLUDED.use_tracking_key, receiver_ids = EXCLUDED.receiver_ids,
-         sandbox = EXCLUDED.sandbox, api_url = EXCLUDED.api_url, status = 'configured', last_error = NULL, last_checked_at = NULL, updated_at = now()`,
-      [actor.workspaceId, secretId, input.useTrackingKey, JSON.stringify(receiverIds), sandbox, apiUrl],
+         sandbox = EXCLUDED.sandbox, api_url = EXCLUDED.api_url, operator_key = EXCLUDED.operator_key, status = 'configured', last_error = NULL, last_checked_at = NULL, updated_at = now()`,
+      [actor.workspaceId, secretId, useTrackingKey, JSON.stringify(receiverIds), sandbox, apiUrl, useOperatorKey],
     );
     if (existing) await tx.query("DELETE FROM secrets WHERE workspace_id = $1 AND id = $2", [actor.workspaceId, existing.secret_id]);
-    await audit(tx, actor, existing ? "dhl_returns.changed" : "dhl_returns.connected", "workspace", actor.workspaceId, { countries: Object.keys(receiverIds), sandbox });
+    await audit(tx, actor, existing ? "dhl_returns.changed" : "dhl_returns.connected", "workspace", actor.workspaceId, { countries: Object.keys(receiverIds), sandbox, operatorKey: useOperatorKey });
   });
 }
 
@@ -148,6 +165,7 @@ export async function checkDhlReturnConnection(ctx: AppContext, actor: Actor): P
   const row = await loadConnection(ctx.db, actor.workspaceId);
   if (!row) throw new ServiceError(404, "NOT_FOUND", "Kein DHL-Retourenzugang hinterlegt.");
   const result = await (await clientFor(ctx, ctx.db, row)).checkAccess();
+  if (!result.ok && row.operator_key) result.detail += " Stimmen Benutzer und Passwort, bitte den Betreiber dieser Installation fragen.";
   await ctx.db.query("UPDATE dhl_return_connections SET status = $2, last_error = $3, last_checked_at = now() WHERE workspace_id = $1", [actor.workspaceId, result.ok ? "ok" : "error", result.ok ? null : result.detail]);
   return result;
 }
@@ -199,7 +217,7 @@ export async function caseReturnLabels(ctx: AppContext, actor: Actor, conversati
   requireRole(actor, ["owner", "agent", "viewer"]);
   const kind = await caseKind(ctx.db, actor.workspaceId, conversationId);
   const row = await loadConnection(ctx.db, actor.workspaceId);
-  return { connected: !!row, sandbox: !!row?.sandbox, labels: await labelsOf(ctx.db, actor.workspaceId, conversationId), replyFiles: REPLY_FILES[kind] };
+  return { connected: !!row && !(await operatorKeyMissing(ctx, ctx.db, row)), sandbox: !!row?.sandbox, labels: await labelsOf(ctx.db, actor.workspaceId, conversationId), replyFiles: REPLY_FILES[kind] };
 }
 
 interface CaseOrder {

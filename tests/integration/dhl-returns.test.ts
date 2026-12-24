@@ -192,4 +192,44 @@ describe("DHL-Retourenlabel", () => {
     assert.equal((await caseReturnLabels(h.ctx, s.agent, caseId)).labels.length, 0);
     assert.equal((await getCase(h.ctx, s.agent, caseId)).caseFiles.length, 0);
   });
+
+  it("needs only the portal login when the installation has a DHL key", async () => {
+    const { h, dhl, s, caseId } = await setup();
+    const cfg = h.ctx.config as { DHL_API_KEY?: string };
+    const login = { user: USER, password: PASSWORD, receiverGermany: "deu", apiUrl: dhl.url };
+    try {
+      await code(saveDhlReturnConnection(h.ctx, s.owner, { ...login, useOperatorKey: true, useTrackingKey: false }), "INVALID");
+      cfg.DHL_API_KEY = KEY;
+      // An own key stored before is dropped with the change.
+      await saveDhlReturnConnection(h.ctx, s.owner, { ...login, apiKey: "OwnKey0000000000000000000000000x", useTrackingKey: false });
+      await saveDhlReturnConnection(h.ctx, s.owner, { useOperatorKey: true, useTrackingKey: true, apiUrl: dhl.url });
+      const view = await getDhlReturnSettings(h.ctx, s.owner);
+      assert.ok(view.configured && view.useOperatorKey && !view.useTrackingKey);
+      assert.ok(!JSON.stringify(view).includes(KEY));
+      const row = await one<{ secret_id: string }>(h.ctx.db, "SELECT secret_id FROM dhl_return_connections WHERE workspace_id = $1", [s.workspaceId]);
+      assert.deepEqual(JSON.parse(await h.ctx.secrets.read(h.ctx.db, s.workspaceId, row!.secret_id)), { user: USER, password: PASSWORD });
+      const ok = await checkDhlReturnConnection(h.ctx, s.owner);
+      assert.equal(ok.ok, true, ok.detail);
+      const preview = await previewReturnLabel(h.ctx, s.agent, caseId);
+      const label = await createReturnLabel(h.ctx, s.agent, caseId, { address: preview.address!, attach: false });
+      assert.ok(label);
+
+      cfg.DHL_API_KEY = undefined;
+      await code(checkDhlReturnConnection(h.ctx, s.owner), "NOT_CONNECTED");
+      const gone = await getDhlReturnSettings(h.ctx, s.owner);
+      assert.ok(gone.configured && gone.status === "error");
+
+      // "Key vom Sendungsstatus" follows a tracking access that uses the installation's key.
+      cfg.DHL_API_KEY = KEY;
+      await saveDhlConnection(h.ctx, s.owner, { useOperatorKey: true });
+      await saveDhlReturnConnection(h.ctx, s.owner, { useTrackingKey: true, apiUrl: dhl.url });
+      assert.equal((await checkDhlReturnConnection(h.ctx, s.owner)).ok, true);
+      cfg.DHL_API_KEY = undefined;
+      const followed = await getDhlReturnSettings(h.ctx, s.owner);
+      assert.ok(followed.configured && followed.status === "error" && /DHL_API_KEY/.test(followed.lastError ?? ""));
+      assert.equal((await caseReturnLabels(h.ctx, s.agent, caseId)).connected, false, "no label button without a key");
+    } finally {
+      cfg.DHL_API_KEY = undefined;
+    }
+  });
 });

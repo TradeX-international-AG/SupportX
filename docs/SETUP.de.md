@@ -123,6 +123,12 @@ Alle drei kommen per Schnittstelle, nicht per Mail. Mails der Marktplätze sind 
    - **Eigenes Keyset je Händler:** ohne diese drei Werte trägt der Inhaber unter *Einstellungen → eBay* App ID, Cert ID und RuName ein.
 3. *Bei eBay anmelden* und mit dem **Verkäuferkonto** zustimmen (Recht „commerce.message“). Danach ruft SupportX Mitglieder-Nachrichten alle 5 Minuten ab.
 
+**DHL (Sendungsstatus und Retourenlabel)**
+1. Im DHL-Entwicklerportal (developer.dhl.com) unter *Apps* eine App mit „Shipment Tracking – Unified“ und, für Retourenlabels, „Parcel DE Returns“ anlegen.
+2. Zwei Wege:
+   - **Ein Schlüssel für alle Händler (empfohlen):** den API-Key (nicht das API-Secret) einmal in `.env` setzen (`DHL_API_KEY`) und SupportX neu starten. Er bleibt auf dem Server und wird nie angezeigt. Der Inhaber klickt beim *DHL-Sendungsstatus* nur auf *Einschalten*; beim *DHL-Retourenlabel* trägt er seinen Zugang zum DHL-Geschäftskundenportal und die Empfänger-ID ein. Das Tageslimit bei DHL (anfangs 250 Abrufe) gilt dann für alle Händler zusammen; mehr über „Request upgrade“ im Portal.
+   - **Eigener Schlüssel je Händler:** ohne diesen Wert trägt der Inhaber den API-Key in den Einstellungen ein. Schon eingetragene eigene Schlüssel gelten weiter.
+
 **Shop Apotheke (Mirakl)**
 1. Im Mirakl-Backoffice von Shop Apotheke in den Benutzereinstellungen den API-Schlüssel kopieren und die Adresse der Instanz notieren (`https://….mirakl.net`).
 2. *Einstellungen → Shop Apotheke verbinden …*, Adresse und Schlüssel eintragen (Shop-ID nur bei mehreren Shops).

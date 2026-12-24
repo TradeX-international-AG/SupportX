@@ -31,6 +31,10 @@ const schema = z.object({
   EBAY_CLIENT_ID: z.string().trim().min(1).optional(),
   EBAY_CLIENT_SECRET: z.string().trim().min(1).optional(),
   EBAY_RU_NAME: z.string().trim().min(1).optional(),
+  // DHL API key of this installation's operator (DHL developer portal, app with "Shipment
+  // Tracking – Unified" and "Parcel DE Returns"). Set it and merchants need no own key;
+  // for return labels they enter only their DHL business customer login.
+  DHL_API_KEY: z.string().trim().regex(/^[A-Za-z0-9_-]{16,128}$/, "16–128 Zeichen, nur Buchstaben, Ziffern, _ und - (der API-Key, nicht das API-Secret)").optional(),
   // Amazon SP-API app of this installation's operator (Solution Provider Portal: app ID,
   // LWA client ID and secret). Set all three and merchants only click "Bei Amazon
   // anmelden"; without them every merchant enters an own app in the settings.
@@ -75,6 +79,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
 export function operatorEbayApp(config: Pick<AppConfig, "EBAY_CLIENT_ID" | "EBAY_CLIENT_SECRET" | "EBAY_RU_NAME">): { clientId: string; clientSecret: string; ruName: string } | null {
   if (!config.EBAY_CLIENT_ID || !config.EBAY_CLIENT_SECRET || !config.EBAY_RU_NAME) return null;
   return { clientId: config.EBAY_CLIENT_ID, clientSecret: config.EBAY_CLIENT_SECRET, ruName: config.EBAY_RU_NAME };
+}
+
+/** The operator's DHL API key, or null when merchants bring their own. Server only, never sent to the browser. */
+export function operatorDhlKey(config: Pick<AppConfig, "DHL_API_KEY">): string | null {
+  return config.DHL_API_KEY ?? null;
 }
 
 /** The operator's Amazon SP-API app, or null when merchants bring their own. Server only, never sent to the browser. */
