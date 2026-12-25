@@ -64,7 +64,7 @@ async function loadVoice(q: Queryable, workspaceId: string): Promise<VoiceRow | 
 
 /** The mailbox phone cases live in (and answers are sent from): the workspace's first Microsoft connection. */
 async function mailboxConnection(q: Queryable, workspaceId: string): Promise<{ id: string; display_name: string } | null> {
-  return one(q, "SELECT id, display_name FROM channel_connections WHERE workspace_id = $1 AND kind = 'microsoft_graph' ORDER BY paused, created_at LIMIT 1", [workspaceId]);
+  return one(q, "SELECT id, display_name FROM channel_connections WHERE workspace_id = $1 AND kind IN ('microsoft_graph', 'imap_mail') ORDER BY paused, (kind <> 'microsoft_graph'), created_at LIMIT 1", [workspaceId]);
 }
 
 // ---------------------------------------------------------------------------

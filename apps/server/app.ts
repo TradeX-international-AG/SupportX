@@ -37,6 +37,7 @@ import {
   verifyReplyRoute,
   type GraphConnectionSettings,
 } from "../../packages/services/connections.ts";
+import { createImapMailbox, listImapMailboxes, updateImapMailbox } from "../../packages/services/imap-mailboxes.ts";
 import { inboxDisplayed } from "../../packages/services/fetch-status.ts";
 import { EBAY_DELETION_PATH, ebayChallengeResponse } from "../../packages/connectors/ebay/account-deletion.ts";
 import { handleEbayAccountDeletion } from "../../packages/services/ebay-account-deletion.ts";
@@ -776,6 +777,20 @@ export async function buildServer(ctx: AppContext, opts: { logger?: boolean; eba
       req.body,
     );
     return { id: await createGraphConnection(ctx, await actor(req), body) };
+  });
+  const imapFields = {
+    username: z.string().max(320).optional(), imapHost: z.string().max(253), imapPort: z.number().int().optional(), imapSecure: z.boolean().optional(),
+    smtpHost: z.string().max(253), smtpPort: z.number().int().optional(), smtpSecure: z.boolean().optional(), sentFolder: z.string().max(200).optional(),
+  };
+  app.get("/api/w/:ws/imap-mailboxes", async (req) => listImapMailboxes(ctx, await actor(req)));
+  app.post("/api/w/:ws/imap-mailboxes", async (req) => {
+    const body = parse(z.object({ displayName: z.string().max(120).optional(), address: z.string().max(320), password: z.string().max(500), initialSyncDays: z.number().int().min(1).max(90).optional(), ...imapFields }), req.body);
+    return { id: await createImapMailbox(ctx, await actor(req), body) };
+  });
+  app.put("/api/w/:ws/imap-mailboxes/:id", async (req) => {
+    const body = parse(z.object({ password: z.string().max(500).optional(), ...imapFields, imapHost: imapFields.imapHost.optional(), smtpHost: imapFields.smtpHost.optional() }), req.body);
+    await updateImapMailbox(ctx, await actor(req), (req.params as { id: string }).id, body);
+    return { ok: true };
   });
   const accountField = z.string().uuid().nullable().optional();
   app.post("/api/w/:ws/connections/kaufland", async (req) => {

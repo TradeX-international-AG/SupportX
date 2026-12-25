@@ -117,6 +117,8 @@ export async function scheduleTick(ctx: AppContext): Promise<void> {
        -- eBay only after the seller's consent; Mirakl only with the operator's permission for background reads.
        AND (kind <> 'ebay_messages' OR config ? 'sellerUsername')
        AND (kind <> 'mirakl_inbox' OR (config->>'backgroundSyncAllowed')::boolean IS TRUE)
+       -- Plugin mailboxes only while the plugin is on.
+       AND (kind <> 'imap_mail' OR EXISTS (SELECT 1 FROM workspace_plugins p WHERE p.workspace_id = channel_connections.workspace_id AND p.plugin_id = 'imap_mail'))
        AND (last_sync_at IS NULL OR last_sync_at < now() - (greatest($1::int, coalesce((config->>'pollIntervalSec')::int, 0)) * interval '1 second'))
        -- After a failure wait 15 minutes; "Zugriff prüfen" or a new secret clears the error at once.
        AND (health <> 'error' OR last_error_at IS NULL OR last_error_at < now() - interval '15 minutes')`,

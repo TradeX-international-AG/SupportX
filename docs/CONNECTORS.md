@@ -263,6 +263,15 @@ Source: "GEL Daten Import API", Spezifikation 3.3 (25.11.2024), handed over by G
 - Fields: sender name/street/zip/town/country from the settings (pickup address), receiver from the plenty delivery address; countries as GEL postal codes (D, A, F, …, only the relations of spec 8.4); one colli, weight in whole kg rounded up, article title on the label; service `srv` (default O = Express 24), optional extra services E/T/V/U/Z (avis A and Altgeräte X need more fields, not supported), optional insurance value.
 - "Prüfen" uses `calculate`, which stores nothing at GEL (it needs "Anzeige Preise" for the customer; a FAILED hint is shown as is).
 - Not verified live: GEL's exact behaviour of `modify` after an unclear create, the 401/FAILED form of a wrong key, label size.
+## IMAP/SMTP mailboxes (0.43.0, plugin `imap_mail`)
+
+- Connector `packages/connectors/imap/imap-mail.ts` (kind `imap_mail`), libraries imapflow, nodemailer, mailparser.
+- Receive: INBOX plus the sent folder (SPECIAL-USE `\\Sent` or configured). Cursor per folder `uidValidity:lastUid`; a changed UIDVALIDITY restarts with a SINCE search, ingestion dedupes by Message-ID. At most 200 mails per round. Thread key: first References id, else In-Reply-To, else own Message-ID.
+- Send: reply to Reply-To, else From of the stored original (refetched by UID), `Re:` subject, In-Reply-To/References, header `x-supportx-outbox-id`. Copy into the sent folder unless the SMTP host files sent mail itself (Gmail). An SMTP drop after DATA is `uncertain`; reconciliation searches the sent folder by the marker header.
+- Security: host must resolve to public addresses (loopback/private only with `ALLOW_TEST_ENDPOINTS`), TLS from the start or STARTTLS required. Password stored as secret `imap_password`.
+- Gmail: personal accounts with app password only. Google Workspace needs OAuth (XOAUTH2), not built. Microsoft 365 stays on the Graph connector.
+- Not verified: no live IMAP/SMTP account has been connected; behaviour of specific providers (sent-folder names, rate limits) is unconfirmed.
+
 ## Shared implementation rules
 
 1. Capabilities start disabled and become available only after implementation and account validation.

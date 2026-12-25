@@ -264,7 +264,7 @@ export function CaseView({ workspaceId, caseId, role, onChanged, onOpenCase }: {
                 <MessageBody text={m.body_text} />
                 {m.has_attachments && <Attachments base={base} messageId={m.id} />}
                 {(data.forwards ?? []).filter((f) => f.message_id === m.id).map((f) => <ForwardLog key={f.id} forward={f} canEdit={canEdit} onResolve={resolveForward} />)}
-                {canEdit && !m.from_case && c.connection_kind === "microsoft_graph" && m.kind !== "own_copy" && <ForwardBox base={base} messageId={m.id} onDone={(note) => { setNotice(note); void load(); }} />}
+                {canEdit && !m.from_case && (c.connection_kind === "microsoft_graph" || c.connection_kind === "imap_mail") && m.kind !== "own_copy" && <ForwardBox base={base} messageId={m.id} onDone={(note) => { setNotice(note); void load(); }} />}
               </article>
             );
           })())}

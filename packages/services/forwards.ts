@@ -4,7 +4,7 @@ import { caseForwardSubject, caseForwardText, forwardMode, forwardSubject, forwa
 import { buildTimeline } from "../core/timeline.ts";
 import { many, one, withTx } from "../storage/db.ts";
 import { audit } from "./audit.ts";
-import { channelFor, loadChannelConnection } from "./connections.ts";
+import { channelFor, isMailKind, loadChannelConnection } from "./connections.ts";
 import { actorId, requireRole, ServiceError, type Actor, type AppContext } from "./context.ts";
 
 /**
@@ -51,7 +51,7 @@ async function loadSource(ctx: AppContext, workspaceId: string, messageId: strin
     [workspaceId, messageId],
   );
   if (!row) throw new ServiceError(404, "NOT_FOUND", "Nachricht nicht gefunden.");
-  if (row.connection_kind !== "microsoft_graph") throw new ServiceError(409, "NOT_SUPPORTED", "Weiterleiten geht nur bei E-Mails aus dem angebundenen Postfach. Marktplatz-Nachrichten bitte im Marktplatz weitergeben.");
+  if (!isMailKind(row.connection_kind)) throw new ServiceError(409, "NOT_SUPPORTED", "Weiterleiten geht nur bei E-Mails aus dem angebundenen Postfach. Marktplatz-Nachrichten bitte im Marktplatz weitergeben.");
   return row;
 }
 
@@ -298,10 +298,10 @@ async function loadCase(ctx: AppContext, workspaceId: string, conversationId: st
 
 /** The mailbox that sends: the case's own one, else a connected mailbox of the workspace (preferably one allowed to send). */
 async function sendingMailbox(ctx: AppContext, workspaceId: string, c: CaseSource): Promise<string | null> {
-  if (c.connection_kind === "microsoft_graph") return c.connection_id;
+  if (isMailKind(c.connection_kind)) return c.connection_id;
   const row = await one<{ id: string }>(
     ctx.db,
-    "SELECT id FROM channel_connections WHERE workspace_id = $1 AND kind = 'microsoft_graph' ORDER BY send_enabled DESC, paused ASC, created_at LIMIT 1",
+    "SELECT id FROM channel_connections WHERE workspace_id = $1 AND kind IN ('microsoft_graph', 'imap_mail') ORDER BY send_enabled DESC, paused ASC, created_at LIMIT 1",
     [workspaceId],
   );
   return row?.id ?? null;

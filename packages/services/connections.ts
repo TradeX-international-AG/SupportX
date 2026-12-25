@@ -1,3 +1,4 @@
+import { ImapMailChannel } from "../connectors/imap/imap-mail.ts";
 import { createHash, randomBytes } from "node:crypto";
 import type { CategoryRule } from "../core/category.ts";
 import { erpName, type ErpProvider, type MessageChannel, type OrderProvider, type OrderScopeRule, type SourcePlatform } from "../core/contracts.ts";
@@ -17,7 +18,11 @@ import { audit } from "./audit.ts";
 import { actorFor } from "./auth.ts";
 import { requireRole, ServiceError, type Actor, type AppContext } from "./context.ts";
 
-export type ChannelKind = "microsoft_graph" | "ebay_messages" | "kaufland_tickets" | "mirakl_inbox";
+export type ChannelKind = "microsoft_graph" | "ebay_messages" | "kaufland_tickets" | "mirakl_inbox" | "imap_mail";
+
+/** Connections that are mailboxes (Microsoft, IMAP/SMTP): mail semantics, follow-ups, forwards, new mails. */
+export const MAIL_KINDS: ReadonlyArray<ChannelKind> = ["microsoft_graph", "imap_mail"];
+export const isMailKind = (kind: string): boolean => (MAIL_KINDS as readonly string[]).includes(kind);
 
 export interface ChannelConnectionRow {
   id: string;
@@ -25,7 +30,7 @@ export interface ChannelConnectionRow {
   kind: ChannelKind;
   display_name: string;
   /** Shape depends on kind; see the *ConnectionSettings interfaces. */
-  config: GraphConnectionSettings & EbayConnectionSettings & KauflandConnectionSettings & MiraklConnectionSettings;
+  config: GraphConnectionSettings & EbayConnectionSettings & KauflandConnectionSettings & MiraklConnectionSettings & Partial<ImapConnectionSettings>;
   secret_id: string | null;
   default_merchant_account_id: string | null;
   default_source_platform: SourcePlatform;
@@ -35,6 +40,22 @@ export interface ChannelConnectionRow {
   last_sync_at: Date | null;
   last_error: string | null;
   credit_notes_enabled?: boolean;
+}
+
+/** IMAP/SMTP mailbox (plugin "imap_mail"). `mailbox` is the address; the password lives in secrets. */
+export interface ImapConnectionSettings {
+  mailbox: string;
+  ownAddresses?: string[];
+  username: string;
+  imapHost: string;
+  imapPort: number;
+  imapSecure: boolean;
+  smtpHost: string;
+  smtpPort: number;
+  smtpSecure: boolean;
+  sentFolder?: string;
+  appendSent?: boolean;
+  initialSyncDays?: number;
 }
 
 export interface GraphConnectionSettings {
@@ -178,6 +199,14 @@ export function buildChannel(row: ChannelConnectionRow, secret: string, opts: { 
       const s = parseSecret<KauflandSecret>(secret, "Kaufland");
       return new KauflandTicketsChannel({ clientKey: s.clientKey, secretKey: s.secretKey, storefronts: c.storefronts, baseUrl: c.baseUrl, initialSyncDays: c.initialSyncDays, allowTestEndpoints: opts.allowTestEndpoints, timeoutMs: opts.timeoutMs });
     }
+    case "imap_mail":
+      return new ImapMailChannel({
+        address: c.mailbox, ownAddresses: c.ownAddresses, username: c.username ?? "", password: secret,
+        imapHost: c.imapHost ?? "", imapPort: c.imapPort ?? 993, imapSecure: c.imapSecure ?? true,
+        smtpHost: c.smtpHost ?? "", smtpPort: c.smtpPort ?? 465, smtpSecure: c.smtpSecure ?? true,
+        sentFolder: c.sentFolder, appendSent: c.appendSent, initialSyncDays: c.initialSyncDays,
+        allowTestEndpoints: opts.allowTestEndpoints, timeoutMs: opts.timeoutMs,
+      });
     case "mirakl_inbox":
       return new MiraklInboxChannel({ baseUrl: c.baseUrl, apiKey: secret, shopId: c.shopId, initialSyncDays: c.initialSyncDays, allowTestEndpoints: opts.allowTestEndpoints, timeoutMs: opts.timeoutMs });
     default:
@@ -417,7 +446,7 @@ export async function createGraphConnection(
 // ---------------------------------------------------------------------------
 // Marketplace channels (owner only). Sending stays off until a reply route is verified.
 
-async function insertChannel(
+export async function insertChannel(
   tx: Queryable,
   actor: Actor,
   input: { kind: ChannelKind; displayName: string; config: object; secretPurpose: string; secret: string; platform: SourcePlatform; defaultMerchantAccountId?: string | null },
@@ -679,7 +708,7 @@ export async function setPlatformSending(ctx: AppContext, actor: Actor, connecti
         [actor.workspaceId, connectionId, platform, actor.type === "user" ? actor.userId : null, "Versand per Klick auf der Marktplatz-Karte freigeschaltet. Die erste Antwort im Marktplatz kontrollieren."],
       );
       await tx.query("UPDATE channel_connections SET send_enabled = true WHERE workspace_id = $1 AND id = $2", [actor.workspaceId, connectionId]);
-    } else if (row.kind !== "microsoft_graph") {
+    } else if (!isMailKind(row.kind)) {
       await tx.query("UPDATE channel_connections SET send_enabled = false WHERE workspace_id = $1 AND id = $2", [actor.workspaceId, connectionId]);
     }
     await audit(tx, actor, enabled ? "sending.platform_enabled" : "sending.platform_disabled", "channel_connection", connectionId, { sourcePlatform: platform });

@@ -7,7 +7,8 @@ import { sameText } from "../connectors/marketplace-common.ts";
 import { OUTBOX_HEADER } from "../connectors/microsoft/graph-mail.ts";
 import { many, one, withTx, type Db, type Queryable, type Tx } from "../storage/db.ts";
 import { audit } from "./audit.ts";
-import { channelFor, loadCategoryRules, loadChannelConnection, loadRoutingRules, type ChannelConnectionRow } from "./connections.ts";
+import { pluginEnabled } from "./plugins.ts";
+import { channelFor, isMailKind, loadCategoryRules, loadChannelConnection, loadRoutingRules, type ChannelConnectionRow } from "./connections.ts";
 import type { AppContext } from "./context.ts";
 import { enqueue } from "./jobs.ts";
 
@@ -110,7 +111,7 @@ export async function ingestMessage(tx: Tx, connection: ChannelConnectionRow, ru
     let outbox = marker && /^[0-9a-f-]{36}$/i.test(marker)
       ? await one<{ id: string }>(tx, "SELECT id FROM outbox WHERE workspace_id = $1 AND id = $2 AND connection_id = $3", [ws, marker, connection.id])
       : null;
-    if (!outbox && connection.kind !== "microsoft_graph") {
+    if (!outbox && !isMailKind(connection.kind)) {
       // Marketplace APIs carry no custom headers: our own reply is recognised by its
       // exact text in the same thread, among sends that are still awaiting confirmation.
       const candidates = await many<{ id: string; body: string; external_message_id: string | null }>(
@@ -149,7 +150,7 @@ export async function ingestMessage(tx: Tx, connection: ChannelConnectionRow, ru
     });
     const customer = message.replyTo[0] ?? message.from;
     // A follow-up from the same customer about the same order joins the case being worked on.
-    if (connection.kind === "microsoft_graph" && kind === "customer") {
+    if (isMailKind(connection.kind) && kind === "customer") {
       const refs = extractOrderReferences(message.subject, newestEmailText(message.bodyText) + "\n" + message.bodyText, route.sourcePlatform as never);
       const target = await followUpTarget(tx, ws, connection.id, customer.address, refs.map((r) => r.value));
       if (target) {
@@ -227,7 +228,7 @@ export async function ingestMessage(tx: Tx, connection: ChannelConnectionRow, ru
   // Request or advertising? A person's decision on the case is never overruled.
   let category = conversation.category;
   // Marketplace channels (eBay, Kaufland, Mirakl) carry only buyer/operator messages, no newsletters: always a request.
-  if (kind === "customer" && conversation.category_source !== "person" && connection.kind === "microsoft_graph") {
+  if (kind === "customer" && conversation.category_source !== "person" && isMailKind(connection.kind)) {
     const decision = categorizeMail({ from: message.from, subject: message.subject, bodyText: latestText, headers: message.headers, hasOrderReference: found.length > 0 }, categoryRules);
     if (decision.ruleId) {
       await tx.query("UPDATE category_rules SET hits = hits + 1, last_hit_at = now() WHERE workspace_id = $1 AND id = $2", [ws, decision.ruleId]);
@@ -291,6 +292,8 @@ export async function applySyncResult(ctx: AppContext, connection: ChannelConnec
 export async function runMailSync(ctx: AppContext, workspaceId: string, connectionId: string): Promise<Record<IngestOutcome, number> | null> {
   const connection = await loadChannelConnection(ctx.db, workspaceId, connectionId);
   if (connection.paused) return null;
+  // Plugin mailboxes are read only while the plugin is on.
+  if (connection.kind === "imap_mail" && !(await pluginEnabled(ctx.db, workspaceId, "imap_mail"))) return null;
   const cursorRows = await many<{ resource: string; cursor: string }>(ctx.db, "SELECT resource, cursor FROM sync_cursors WHERE connection_id = $1", [connection.id]);
   const cursors = Object.fromEntries(cursorRows.map((r) => [r.resource, r.cursor]));
   try {
@@ -346,7 +349,7 @@ export async function mergeSplitFollowUps(db: Db): Promise<number> {
     db,
     `SELECT DISTINCT ON (s.id) s.workspace_id, s.id AS source, t.id AS target
        FROM conversations s
-       JOIN channel_connections cc ON cc.workspace_id = s.workspace_id AND cc.id = s.connection_id AND cc.kind = 'microsoft_graph'
+       JOIN channel_connections cc ON cc.workspace_id = s.workspace_id AND cc.id = s.connection_id AND cc.kind IN ('microsoft_graph', 'imap_mail')
        JOIN conversations t ON t.workspace_id = s.workspace_id AND t.connection_id = s.connection_id AND t.id <> s.id
         AND t.created_at < s.created_at AND t.category = 'support'
         AND lower(t.customer_address) = lower(s.customer_address)

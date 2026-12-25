@@ -17,7 +17,8 @@ import { AiProviderError } from "../ai/index.ts";
 import { RulesProvider } from "../ai/rules.ts";
 import { many, one, withTx, type Queryable, type Tx } from "../storage/db.ts";
 import { audit } from "./audit.ts";
-import { channelFor, loadChannelConnection } from "./connections.ts";
+import { pluginEnabled } from "./plugins.ts";
+import { channelFor, isMailKind, loadChannelConnection } from "./connections.ts";
 import { attachToNewDraft, outboxAttachments, supersedeOpenDrafts } from "./documents.ts";
 import { customerImagesForDraft } from "./attachments.ts";
 import { actorId, requireRole, ServiceError, type Actor, type AppContext } from "./context.ts";
@@ -727,14 +728,18 @@ export async function dispatchOutbox(ctx: AppContext, workspaceId: string, outbo
   const connection = await loadChannelConnection(ctx.db, workspaceId, reserved.row.connection_id);
   let outcome: ReplyOutcome | null = null;
   let attachments: ReplyAttachment[] = [];
+  // A switched-off plugin mailbox sends nothing (the plugin stops at once).
+  if (connection.kind === "imap_mail" && !(await pluginEnabled(ctx.db, workspaceId, "imap_mail"))) {
+    outcome = { state: "rejected", error: "Das Plugin „Gmail und IMAP-Postfächer“ ist ausgeschaltet; es wurde nichts verschickt.", retryable: false };
+  }
   try {
-    attachments = await outboxAttachments(ctx, workspaceId, reserved.row.document_ids ?? []);
+    if (!outcome) attachments = await outboxAttachments(ctx, workspaceId, reserved.row.document_ids ?? []);
   } catch (error) {
     // Nothing left our side yet: a clear failure, never a send without the approved files.
     outcome = { state: "rejected", error: (error as Error).message, retryable: false };
   }
   try {
-    if (!outcome && reserved.phone && (!reserved.newMail || connection.kind !== "microsoft_graph")) {
+    if (!outcome && reserved.phone && (!reserved.newMail || !isMailKind(connection.kind))) {
       outcome = { state: "rejected", error: reserved.portal ? "Für diese Rücksendung ist keine Mailadresse hinterlegt; es wurde nichts verschickt." : "Für diesen Anruf ist keine Mailadresse aus weclapp hinterlegt; es wurde nichts verschickt.", retryable: false };
     }
     if (!outcome) outcome = await (await channelFor(ctx, ctx.db, connection)).sendReply({ inReplyToExternalId: reserved.inboundExternalId, externalThreadKey: reserved.threadKey, bodyText: reserved.row.body, outboxMarker: outboxId, ...(attachments.length ? { attachments } : {}), ...(reserved.newMail ? { newMail: reserved.newMail } : {}) });
