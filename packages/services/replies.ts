@@ -17,6 +17,7 @@ import { AiProviderError } from "../ai/index.ts";
 import { RulesProvider } from "../ai/rules.ts";
 import { many, one, withTx, type Queryable, type Tx } from "../storage/db.ts";
 import { audit } from "./audit.ts";
+import { recordChatReply } from "./live-chat.ts";
 import { pluginEnabled } from "./plugins.ts";
 import { channelFor, isMailKind, loadChannelConnection } from "./connections.ts";
 import { attachToNewDraft, outboxAttachments, supersedeOpenDrafts } from "./documents.ts";
@@ -730,7 +731,10 @@ export async function dispatchOutbox(ctx: AppContext, workspaceId: string, outbo
   let attachments: ReplyAttachment[] = [];
   // A switched-off plugin mailbox sends nothing (the plugin stops at once).
   if (connection.kind === "imap_mail" && !(await pluginEnabled(ctx.db, workspaceId, "imap_mail"))) {
-    outcome = { state: "rejected", error: "Das Plugin „Gmail und IMAP-Postfächer“ ist ausgeschaltet; es wurde nichts verschickt.", retryable: false };
+    outcome = { state: "rejected", error: "Das Plugin „IMAP-Postfächer (auch Gmail)“ ist ausgeschaltet; es wurde nichts verschickt.", retryable: false };
+  }
+  if (connection.kind === "live_chat" && !(await pluginEnabled(ctx.db, workspaceId, "live_chat"))) {
+    outcome = { state: "rejected", error: "Das Plugin „Live-Chat“ ist ausgeschaltet; die Antwort erscheint nicht im Chat-Fenster.", retryable: false };
   }
   try {
     if (!outcome) attachments = await outboxAttachments(ctx, workspaceId, reserved.row.document_ids ?? []);
@@ -748,7 +752,7 @@ export async function dispatchOutbox(ctx: AppContext, workspaceId: string, outbo
   }
 
   const result: ReplyOutcome = outcome;
-  return withTx(ctx.db, async (tx) => {
+  const state = await withTx(ctx.db, async (tx) => {
     const actor = { type: "worker" as const, workspaceId };
     const outcome = result;
     if (outcome.state === "provider_accepted") {
@@ -778,6 +782,9 @@ export async function dispatchOutbox(ctx: AppContext, workspaceId: string, outbo
     await audit(tx, actor, "reply.delivery_uncertain", "outbox", outboxId, { error: outcome.error });
     return "delivery_uncertain";
   });
+  // The chat window shows what is stored: storing the reply is the delivery (and confirms the entry).
+  if (state === "provider_accepted" && connection.kind === "live_chat") await recordChatReply(ctx, connection, outboxId);
+  return state;
 }
 
 /** Look for the sent copy. Never resends; an unresolved uncertainty waits for a person. */

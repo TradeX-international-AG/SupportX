@@ -37,7 +37,7 @@ export interface OriginInput {
 }
 
 /** Platforms that say nothing about where the order was placed. */
-const NEUTRAL: ReadonlySet<string> = new Set(["email", "phone", "portal"]);
+const NEUTRAL: ReadonlySet<string> = new Set(["email", "phone", "portal", "chat"]);
 
 /** Spellings of each marketplace in weclapp channel names and customer texts. */
 const ALIASES: ReadonlyArray<[SourcePlatform, RegExp]> = [

@@ -272,6 +272,12 @@ Source: "GEL Daten Import API", Spezifikation 3.3 (25.11.2024), handed over by G
 - Gmail: personal accounts with app password only. Google Workspace needs OAuth (XOAUTH2), not built. Microsoft 365 stays on the Graph connector.
 - Not verified: no live IMAP/SMTP account has been connected; behaviour of specific providers (sent-folder names, rate limits) is unconfirmed.
 
+## Live chat (0.44.0, plugin `live_chat`)
+
+- No remote provider: connector `packages/connectors/chat/live-chat.ts` (kind `live_chat`) only accepts a reply; the dispatcher then stores it as our own message in the thread (`recordChatReply`), which confirms the outbox entry. Visitor messages are stored on arrival (`packages/services/live-chat.ts`), not polled.
+- Public routes `/chat/widget.js`, `/chat/<key>`, `/chat/<key>/start`, `/chat/<key>/messages`. CORS only for the listed origins, never with credentials; the visitor token (`sxc_…`, stored as hash) travels in `x-supportx-chat-token`.
+- The visitor sees only their own messages and sent replies, never notes, drafts or other cases.
+
 ## Shared implementation rules
 
 1. Capabilities start disabled and become available only after implementation and account validation.

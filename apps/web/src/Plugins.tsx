@@ -54,6 +54,7 @@ export function PluginsTab({ base, owner, erp }: { base: string; owner: boolean;
               )}
               {p.id === "return_portal" && p.enabled && owner && <ReturnPortalSettings base={base} erp={erp} />}
               {p.id === "imap_mail" && p.enabled && owner && <ImapMailboxes base={base} />}
+              {p.id === "live_chat" && p.enabled && owner && <LiveChatSettings base={base} />}
             </div>
           ))}
         </section>
@@ -260,6 +261,77 @@ function ImapMailboxes({ base }: { base: string }) {
           <div className="row"><button className="primary small" type="submit" disabled={busy}>{busy ? "Prüft …" : "Verbinden und testen"}</button><button className="ghost small" type="button" onClick={() => setAdding(false)}>Abbrechen</button></div>
         </form>
       )}
+      {error && <p className="error">{error}</p>}
+      {notice && <p className="notice ok">{notice}</p>}
+    </div>
+  );
+}
+
+interface ChatSettings {
+  enabled: boolean; configured: boolean; key: string | null; snippet: string | null; title: string; greeting: string; allowedOrigins: string[];
+  connectionId: string | null; repliesOn: boolean; paused: boolean; chatsLast7Days: number;
+}
+
+function LiveChatSettings({ base }: { base: string }) {
+  const [data, setData] = useState<ChatSettings | null>(null);
+  const [form, setForm] = useState({ title: "", greeting: "", origins: "" });
+  const [routeOpen, setRouteOpen] = useState(false);
+  const [routeNote, setRouteNote] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const load = useCallback(() => api<ChatSettings>("GET", `${base}/live-chat`).then((d) => {
+    setData(d);
+    setForm({ title: d.title, greeting: d.greeting, origins: d.allowedOrigins.join("\n") });
+  }, (e: Error) => setError(e.message)), [base]);
+  useEffect(() => void load(), [load]);
+  const run = async (fn: () => Promise<unknown>, ok: string) => {
+    setError(null); setNotice(null);
+    try {
+      await fn();
+      setNotice(ok);
+      await load();
+      return true;
+    } catch (e) {
+      setError((e as Error).message);
+      return false;
+    }
+  };
+  if (!data) return <p className="muted small">{error ?? "Lädt …"}</p>;
+  const origins = form.origins.split(/[\s,]+/).map((o) => o.trim()).filter(Boolean);
+  const save = () => run(() => api("PUT", `${base}/live-chat`, { title: form.title, greeting: form.greeting, allowedOrigins: origins }), data.configured ? "Gespeichert." : "Chat angelegt. Jetzt die Zeile unten in den Shop einfügen.");
+  return (
+    <div className="stack plugin-settings">
+      <label className="field"><span>Shop-Adressen, auf denen das Fenster erscheinen darf</span>
+        <textarea rows={2} value={form.origins} placeholder={"https://www.mein-shop.de"} onChange={(e) => setForm({ ...form, origins: e.target.value })} />
+      </label>
+      <p className="muted small">Je Zeile eine Adresse mit https, ohne Pfad. Auf anderen Seiten zeigt das Fenster nichts an.</p>
+      <label className="field"><span>Überschrift im Fenster</span><input value={form.title} maxLength={80} placeholder="leer: Name des Arbeitsbereichs" onChange={(e) => setForm({ ...form, title: e.target.value })} /></label>
+      <label className="field"><span>Begrüßung</span><textarea rows={2} value={form.greeting} maxLength={500} placeholder="Hallo! Wie können wir helfen? Mit Bestellnummer geht es am schnellsten." onChange={(e) => setForm({ ...form, greeting: e.target.value })} /></label>
+      <div className="row"><button className="primary small" onClick={() => void save()}>{data.configured ? "Speichern" : "Chat anlegen"}</button></div>
+      {data.snippet && (
+        <div className="stack">
+          <span className="small">Diese Zeile vor <code>&lt;/body&gt;</code> in den Shop einfügen (bei Shopify im Theme unter „theme.liquid“):</span>
+          <code className="snippet">{data.snippet}</code>
+          <div className="row">
+            <button className="small" onClick={() => void navigator.clipboard.writeText(data.snippet!).then(() => setNotice("Zeile kopiert."))}>Zeile kopieren</button>
+            <button className="ghost small" onClick={() => { if (window.confirm("Neuen Schlüssel erzeugen? Die bisherige Zeile im Shop funktioniert dann sofort nicht mehr, offene Chats enden.")) void run(() => api("POST", `${base}/live-chat/key`), "Neuer Schlüssel. Bitte die neue Zeile im Shop einsetzen."); }}>Neuen Schlüssel erzeugen</button>
+            {data.connectionId && <button className="ghost small" onClick={() => void run(() => api("POST", `${base}/connections/${data.connectionId}/paused`, { paused: !data.paused }), data.paused ? "Chat wieder an." : "Chat pausiert. Das Fenster erscheint nicht mehr im Shop.")}>{data.paused ? "Fortsetzen" : "Pausieren"}</button>}
+          </div>
+          <span className="small">Antworten im Fenster: {data.repliesOn ? <span className="pill ok">frei</span> : <span className="pill muted">noch gesperrt, nur Entwürfe</span>} · Chats in den letzten 7 Tagen: {data.chatsLast7Days}</span>
+          {data.connectionId && (data.repliesOn
+            ? <div className="row"><button className="ghost small" onClick={() => void run(() => api("POST", `${base}/connections/${data.connectionId}/send-enabled`, { enabled: false }), "Antworten gesperrt.")}>Antworten sperren</button></div>
+            : !routeOpen
+              ? <div className="row"><button className="small" onClick={() => { setRouteOpen(true); setRouteNote(""); }}>Antworten freischalten</button></div>
+              : (
+                <form className="stack inset" onSubmit={(e) => { e.preventDefault(); void run(() => api("POST", `${base}/connections/${data.connectionId}/routes`, { sourcePlatform: "chat", evidenceNote: routeNote.trim() }).then(() => api("POST", `${base}/connections/${data.connectionId}/send-enabled`, { enabled: true })), "Antworten freigeschaltet. Jede Antwort erscheint erst nach Freigabe im Fall.").then((ok) => { if (ok) setRouteOpen(false); }); }}>
+                  <span className="small">Bitte vorher im Shop einmal selbst eine Testnachricht schreiben und prüfen, dass der Fall im Posteingang ankommt. Dann hier vermerken, wie geprüft wurde.</span>
+                  <input value={routeNote} onChange={(e) => setRouteNote(e.target.value)} placeholder="z. B. Testchat auf der Startseite, Fall kam an" maxLength={2000} required />
+                  <div className="row"><button className="primary small" type="submit">Freischalten</button><button className="ghost small" type="button" onClick={() => setRouteOpen(false)}>Abbrechen</button></div>
+                </form>
+              ))}
+        </div>
+      )}
+      <p className="muted small">Besucher schreiben ohne Anmeldung; Name und E-Mail sind freiwillig und nicht geprüft. Bestelldaten deshalb nur nennen, wenn die Angaben zur Bestellung passen. Antworten sehen Besucher, solange die Seite offen ist oder wenn sie mit demselben Browser wiederkommen. Dateien und eine Benachrichtigung per Mail gibt es im Chat noch nicht.</p>
       {error && <p className="error">{error}</p>}
       {notice && <p className="notice ok">{notice}</p>}
     </div>

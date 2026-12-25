@@ -1,3 +1,4 @@
+import { LiveChatChannel } from "../connectors/chat/live-chat.ts";
 import { ImapMailChannel } from "../connectors/imap/imap-mail.ts";
 import { createHash, randomBytes } from "node:crypto";
 import type { CategoryRule } from "../core/category.ts";
@@ -18,7 +19,7 @@ import { audit } from "./audit.ts";
 import { actorFor } from "./auth.ts";
 import { requireRole, ServiceError, type Actor, type AppContext } from "./context.ts";
 
-export type ChannelKind = "microsoft_graph" | "ebay_messages" | "kaufland_tickets" | "mirakl_inbox" | "imap_mail";
+export type ChannelKind = "microsoft_graph" | "ebay_messages" | "kaufland_tickets" | "mirakl_inbox" | "imap_mail" | "live_chat";
 
 /** Connections that are mailboxes (Microsoft, IMAP/SMTP): mail semantics, follow-ups, forwards, new mails. */
 export const MAIL_KINDS: ReadonlyArray<ChannelKind> = ["microsoft_graph", "imap_mail"];
@@ -199,6 +200,8 @@ export function buildChannel(row: ChannelConnectionRow, secret: string, opts: { 
       const s = parseSecret<KauflandSecret>(secret, "Kaufland");
       return new KauflandTicketsChannel({ clientKey: s.clientKey, secretKey: s.secretKey, storefronts: c.storefronts, baseUrl: c.baseUrl, initialSyncDays: c.initialSyncDays, allowTestEndpoints: opts.allowTestEndpoints, timeoutMs: opts.timeoutMs });
     }
+    case "live_chat":
+      return new LiveChatChannel();
     case "imap_mail":
       return new ImapMailChannel({
         address: c.mailbox, ownAddresses: c.ownAddresses, username: c.username ?? "", password: secret,

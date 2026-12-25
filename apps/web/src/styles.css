@@ -465,3 +465,5 @@ button.pattern-choice code { font-family: var(--mono); font-size: 12px; color: v
 .login.portal h1 { margin: 0 0 4px; font-size: 22px; }
 .portal-line { border: 1px solid var(--line); border-radius: var(--radius); padding: 10px 12px; margin: 0; }
 .portal-line label.row { margin: 0; }
+
+.snippet { display: block; padding: 8px 10px; background: var(--surface-2, #f4f4f4); border-radius: 6px; font-family: "JetBrains Mono", ui-monospace, monospace; font-size: 12px; word-break: break-all; user-select: all; }

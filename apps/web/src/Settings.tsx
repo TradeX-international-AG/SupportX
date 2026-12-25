@@ -44,7 +44,7 @@ interface SettingsData {
   catalog: Descriptor[]; ai: { provider: string; model: string; promptVersion: string }; sendMode: string; demoMode: boolean; ebayOperatorApp?: boolean;
 }
 
-const PLATFORMS = ALL_PLATFORMS.filter((p) => p !== "phone" && p !== "portal");
+const PLATFORMS = ALL_PLATFORMS.filter((p) => p !== "phone" && p !== "portal" && p !== "chat");
 const IMPL_LABEL: Record<string, string> = { implemented: "umgesetzt", via_microsoft_mail: "über Microsoft-Postfach", planned: "geplant" };
 const KIND_LABEL: Record<ChannelKind, string> = { microsoft_graph: "Microsoft-Postfach", ebay_messages: "eBay", kaufland_tickets: "Kaufland", mirakl_inbox: "Mirakl" };
 /** Name of the marketplace behind a connection (Mirakl connections: the operator, e.g. Douglas). */

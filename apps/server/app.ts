@@ -58,6 +58,8 @@ import {
 } from "../../packages/services/sendx.ts";
 import { attachReturnLabel, caseReturnLabels, checkDhlReturnConnection, createReturnLabel, deleteDhlReturnConnection, getDhlReturnSettings, previewReturnLabel, saveDhlReturnConnection } from "../../packages/services/dhl-returns.ts";
 import { listPlugins, setPluginEnabled } from "../../packages/services/plugins.ts";
+import { CHAT_WIDGET_JS } from "../../packages/core/chat-widget-script.ts";
+import { chatMessages, chatOriginAllowed, chatSend, chatStart, chatWidgetInfo, getChatSettings, rotateChatKey, saveChatSettings } from "../../packages/services/live-chat.ts";
 import { clientHash, getReturnPortalSettings, portalCheck, portalSubmit, publicPortalInfo, rotateReturnPortalKey, saveReturnPortalSettings } from "../../packages/services/return-portal.ts";
 import { createPhoneToken, deletePhoneConnection, getPhoneSettings, handlePhoneWebhook, phoneInvoiceRequest, phoneOrderStatus, savePhoneSettings, workspaceForToolToken } from "../../packages/services/phone.ts";
 import { AMAZON_CALLBACK_PATH, AMAZON_LOGIN_PATH, completeAmazonConsent, continueAmazonConsent, startAmazonConsent } from "../../packages/services/amazon-oauth.ts";
@@ -995,6 +997,61 @@ export async function buildServer(ctx: AppContext, opts: { logger?: boolean; eba
     return answer ? reply.header("Cache-Control", "no-store").send(answer) : reply.status(404).send(portalNotFound);
   });
 
+  // --- Live chat (plugin): owner settings + the public window -------------------
+  app.get("/api/w/:ws/live-chat", async (req) => getChatSettings(ctx, await actor(req)));
+  app.put("/api/w/:ws/live-chat", async (req) => {
+    await saveChatSettings(ctx, await actor(req), parse(z.object({ title: z.string().max(200).optional(), greeting: z.string().max(1000).optional(), allowedOrigins: z.array(z.string().max(300)).max(20).optional() }), req.body));
+    return { ok: true };
+  });
+  app.post("/api/w/:ws/live-chat/key", async (req) => {
+    await rotateChatKey(ctx, await actor(req));
+    return { ok: true };
+  });
+
+  app.get("/chat/widget.js", async (_req, reply) =>
+    reply.type("application/javascript; charset=utf-8").header("Cache-Control", "public, max-age=300").header("Cross-Origin-Resource-Policy", "cross-origin").send(CHAT_WIDGET_JS));
+  // The window runs on the merchant's shop: only origins the owner listed get a CORS answer.
+  // Browsers always send Origin on these cross-site calls; a foreign or missing one reads as "not found".
+  const chatNotFound = { error: "NOT_FOUND", message: "Chat nicht verfügbar." };
+  const chatCors = async (req: FastifyRequest, reply: FastifyReply): Promise<boolean> => {
+    const origin = typeof req.headers.origin === "string" ? req.headers.origin : undefined;
+    if (!(await chatOriginAllowed(ctx, (req.params as { key: string }).key, origin))) return false;
+    reply.header("Access-Control-Allow-Origin", origin!).header("Vary", "Origin").header("Cache-Control", "no-store");
+    return true;
+  };
+  const chatPreflight = async (req: FastifyRequest, reply: FastifyReply) => {
+    if (!(await chatCors(req, reply))) return reply.status(404).send(chatNotFound);
+    return reply.header("Access-Control-Allow-Methods", "GET, POST").header("Access-Control-Allow-Headers", "content-type, x-supportx-chat-token").header("Access-Control-Max-Age", "600").status(204).send();
+  };
+  app.options("/chat/:key", chatPreflight);
+  app.options("/chat/:key/start", chatPreflight);
+  app.options("/chat/:key/messages", chatPreflight);
+  const chatToken = (req: FastifyRequest) => String(req.headers["x-supportx-chat-token"] ?? "");
+  const origin = (req: FastifyRequest) => (typeof req.headers.origin === "string" ? req.headers.origin : undefined);
+  const chatPost = { bodyLimit: 16_000 };
+  app.get("/chat/:key", async (req, reply) => {
+    if (!(await chatCors(req, reply))) return reply.status(404).send(chatNotFound);
+    const info = await chatWidgetInfo(ctx, (req.params as { key: string }).key, origin(req));
+    return info ? reply.send(info) : reply.status(404).send(chatNotFound);
+  });
+  app.post("/chat/:key/start", chatPost, async (req, reply) => {
+    if (!(await chatCors(req, reply))) return reply.status(404).send(chatNotFound);
+    const body = parse(z.object({ name: z.string().max(200).optional(), email: z.string().max(254).optional(), text: z.string().max(8000) }), req.body);
+    const answer = await chatStart(ctx, (req.params as { key: string }).key, origin(req), clientHash(req.ip, ctx.now()), body);
+    return answer ? reply.send(answer) : reply.status(404).send(chatNotFound);
+  });
+  app.get("/chat/:key/messages", async (req, reply) => {
+    if (!(await chatCors(req, reply))) return reply.status(404).send(chatNotFound);
+    const answer = await chatMessages(ctx, (req.params as { key: string }).key, origin(req), chatToken(req));
+    return answer ? reply.send(answer) : reply.status(404).send(chatNotFound);
+  });
+  app.post("/chat/:key/messages", chatPost, async (req, reply) => {
+    if (!(await chatCors(req, reply))) return reply.status(404).send(chatNotFound);
+    const body = parse(z.object({ text: z.string().max(8000) }), req.body);
+    const answer = await chatSend(ctx, (req.params as { key: string }).key, origin(req), chatToken(req), body.text);
+    return answer ? reply.send(answer) : reply.status(404).send(chatNotFound);
+  });
+
   // --- Microsoft Graph change notifications (optional push trigger) -------------
   app.post("/webhooks/microsoft/:connectionId", async (req, reply) => {
     const query = req.query as { validationToken?: string };
@@ -1016,7 +1073,7 @@ export async function buildServer(ctx: AppContext, opts: { logger?: boolean; eba
   if (existsSync(webDist)) {
     await app.register(fastifyStatic, { root: webDist, wildcard: false });
     app.setNotFoundHandler((req, reply) => {
-      if (req.url.startsWith("/api/") || req.url.startsWith("/webhooks/") || req.url.startsWith("/portal/")) return reply.status(404).send({ error: "NOT_FOUND", message: "Nicht gefunden." });
+      if (req.url.startsWith("/api/") || req.url.startsWith("/webhooks/") || req.url.startsWith("/portal/") || req.url.startsWith("/chat/")) return reply.status(404).send({ error: "NOT_FOUND", message: "Nicht gefunden." });
       return reply.sendFile("index.html");
     });
   }

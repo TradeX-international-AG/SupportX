@@ -31,7 +31,7 @@ Rückgabeportal zuerst.
 ## Reihenfolge der nächsten Plugins (Vorschlag)
 
 1. **Gmail/IMAP-Postfächer** – gebaut in 0.43.0 (Lars „Ja passt“ 25.12.2026). Privates Gmail mit App-Passwort; Google Workspace braucht OAuth, noch nicht gebaut.
-2. **Live-Chat** – eigenes Widget, kein Fremdkonto nötig.
+2. **Live-Chat** – gebaut in 0.44.0: eigenes Fenster per Script-Zeile, kein Fremdkonto. Offen: Dateien im Chat, Mail-Hinweis an Besucher, die gegangen sind.
 3. **WhatsApp Business** (Meta Cloud API), danach **Instagram** und **Facebook
    Messenger** (gleiche Meta-App, App-Prüfung bei Meta nötig).
 4. **JTL** und **Xentral** als weitere Warenwirtschaft hinter `OrderProvider`

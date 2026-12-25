@@ -28,6 +28,7 @@ export function sendableInvoices(order: OrderRecord): InvoiceFact[] {
 const ROUTE_LABEL: Record<ChannelKind, string> = {
   microsoft_graph: "als Antwort auf die Mail des Kunden (bei Amazon über die Amazon-Käufernachricht)",
   imap_mail: "als Antwort auf die Mail des Kunden",
+  live_chat: "im Chat-Fenster",
   kaufland_tickets: "im Kaufland-Ticket",
   mirakl_inbox: "in der Nachricht im Marktplatz (Mirakl)",
   ebay_messages: "als eBay-Nachricht",
