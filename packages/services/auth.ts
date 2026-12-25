@@ -64,8 +64,11 @@ export async function userForSession(db: Db, token: string | undefined): Promise
   return one(db, "SELECT u.id, u.email, u.display_name FROM user_sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = $1 AND s.expires_at > now()", [tokenHash(token)]);
 }
 
-export async function workspacesFor(db: Db, userId: string): Promise<Array<{ id: string; name: string; role: Role }>> {
-  return many(db, "SELECT w.id, w.name, m.role FROM memberships m JOIN workspaces w ON w.id = m.workspace_id WHERE m.user_id = $1 ORDER BY w.name", [userId]);
+/** `sendx`: SendX works on plentymarkets orders only, so its tab is shown only where plentymarkets is the order system. */
+export async function workspacesFor(db: Db, userId: string): Promise<Array<{ id: string; name: string; role: Role; sendx: boolean }>> {
+  return many(db, `SELECT w.id, w.name, m.role,
+      EXISTS (SELECT 1 FROM erp_connections e WHERE e.workspace_id = w.id AND e.provider = 'plentymarkets') AS sendx
+    FROM memberships m JOIN workspaces w ON w.id = m.workspace_id WHERE m.user_id = $1 ORDER BY w.name`, [userId]);
 }
 
 /**

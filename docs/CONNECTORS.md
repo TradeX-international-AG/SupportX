@@ -228,6 +228,8 @@ SupportX creates return labels with the **DHL Parcel DE Returns API v1** (Post &
 
 ## SendX: DHL labels from plentymarkets (0.36.0)
 
+Since 0.40.1 the tab and its settings cards show only in workspaces with plentymarkets as order system (`sendx` in `GET /api/me`).
+
 Ticket #609F, plan `docs/plans/sendx-609F-plan.md`. Logic in `packages/services/sendx.ts` (shared by API and a future MCP tool), plenty calls in `PlentyOrderProvider.shipping()` (`packages/connectors/plentymarkets/adapter.ts`), mail in `packages/connectors/resend/mail.ts`, data in migration `040_sendx.sql`.
 
 - **plenty routes** (official OpenAPI file `openApiV2WithExamples.min.json`, read 07.12.2026): `GET /rest/orders/shipping/presets` (shipping profiles), `GET /rest/orders/shipping/active_shipping_service_providers` (codes for the registration; answer type "mixed"), `GET /rest/orders/shipping/package_types`, `PUT /rest/orders/{id}` with `properties: [{ typeId: 2, value }]` (type 2 = SHIPPING_PROFILE; the old `PUT /rest/orders/{id}/properties/{typeId}` is deprecated), `POST /rest/orders/{id}/shipping/packages` `{ packageId (package type), weight (g) }`, `GET …/shipping/shipping_information` (`shippingStatus`), `POST …/shipping/register_shipment?shippingProviderCode=…` (one order per call), `GET …/shipping/packages?with=labelBase64` (`packageNumber`, `labelBase64`), `PUT /rest/orders/{id}` `{ statusId }`. The route `POST /rest/shipping_center/register_shipment` seen in plenty's UI is not in the public reference and is not used. `DELETE …/shipping/cancel_shipment` is never called.

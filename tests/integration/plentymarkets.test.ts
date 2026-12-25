@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { after, afterEach, describe, it } from "node:test";
 import { resetPlentyCaches } from "../../packages/connectors/plentymarkets/adapter.ts";
+import { workspacesFor } from "../../packages/services/auth.ts";
 import { checkErp, deleteErpConnection, upsertPlentyConnection, upsertWeclappConnection } from "../../packages/services/connections.ts";
 import type { ServiceError } from "../../packages/services/context.ts";
 import { enrichConversation, linkOrderManually } from "../../packages/services/matching.ts";
@@ -75,11 +76,18 @@ describe("plentymarkets as order system", () => {
     // One order system per workspace: weclapp is set up by the seed.
     await assert.rejects(upsertPlentyConnection(h.ctx, s.owner, { baseUrl: fake.baseUrl, ...creds }), (e: ServiceError) => e.code === "OTHER_ERP");
     await assert.rejects(deleteErpConnection(h.ctx, s.agent), (e: ServiceError) => e.code === "FORBIDDEN");
+    // SendX (menu tab) only with plentymarkets as order system.
+    const sendx = async (): Promise<boolean | undefined> => (await workspacesFor(h!.ctx.db, s.ownerUserId)).find((w) => w.id === s.workspaceId)?.sendx;
+    assert.equal(await sendx(), false, "weclapp: no SendX");
     await deleteErpConnection(h.ctx, s.owner);
+    assert.equal(await sendx(), false, "no order system: no SendX");
 
     await assert.rejects(upsertPlentyConnection(h.ctx, s.owner, { baseUrl: "https://shop.example.com", ...creds }), (e: ServiceError) => e.code === "INVALID_URL");
     await assert.rejects(upsertPlentyConnection(h.ctx, s.agent, { baseUrl: fake.baseUrl, ...creds }), (e: ServiceError) => e.code === "FORBIDDEN");
     await upsertPlentyConnection(h.ctx, s.owner, { baseUrl: `${fake.baseUrl}/rest/`, ...creds });
+    assert.equal(await sendx(), true);
+    const other = await seedWorkspace(h, "other");
+    assert.deepEqual((await workspacesFor(h.ctx.db, other.ownerUserId)).map((w) => w.sendx), [false], "another workspace's plentymarkets does not count");
     const row = await one<{ base_url: string; username: string; provider: string; search_fields: string[] }>(h.ctx.db, "SELECT base_url, username, provider, search_fields FROM erp_connections WHERE workspace_id = $1", [s.workspaceId]);
     assert.equal(row?.base_url, fake.baseUrl, "/rest is cut off");
     assert.equal(row?.provider, "plentymarkets");

@@ -86,6 +86,8 @@ export function Settings({ workspaceId, role }: { workspaceId: string; role: Rol
       const result = await fn();
       if (success) setNotice(success(result));
       await load();
+      // The menu shows SendX only with plentymarkets connected.
+      window.dispatchEvent(new Event("supportx-erp"));
     } catch (err) {
       setError((err as Error).message);
     }
@@ -201,8 +203,8 @@ export function Settings({ workspaceId, role }: { workspaceId: string; role: Rol
 
       <DhlTrackingCard base={base} owner={owner} />
       <DhlReturnsCard base={base} owner={owner} />
-      <SendxSettingsCard base={base} owner={owner} />
-      <GelSettingsCard base={base} owner={owner} />
+      {plentyErp && <SendxSettingsCard base={base} owner={owner} />}
+      {plentyErp && <GelSettingsCard base={base} owner={owner} />}
       <PhoneHotlineCard base={base} owner={owner} />
       </>}
 

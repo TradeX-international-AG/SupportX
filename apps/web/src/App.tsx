@@ -9,7 +9,7 @@ import { parseSettingsTab, settingsHash } from "./settings-tabs.ts";
 
 interface Me {
   user: { id: string; email: string; display_name: string };
-  workspaces: Array<{ id: string; name: string; role: "owner" | "agent" | "viewer" }>;
+  workspaces: Array<{ id: string; name: string; role: "owner" | "agent" | "viewer"; sendx: boolean }>;
   demoMode: boolean;
   sendMode: string;
 }
@@ -85,6 +85,12 @@ export function App() {
     }
   }, []);
   useEffect(() => void load(), [load]);
+  // The order system was connected or removed: the SendX tab depends on it.
+  useEffect(() => {
+    const reload = () => void api<Me>("GET", "/api/me").then(setMe, () => {});
+    window.addEventListener("supportx-erp", reload);
+    return () => window.removeEventListener("supportx-erp", reload);
+  }, []);
   const own = useWorkspaceTheme(me ? workspaceId : null);
   // Open refunds for the menu, refreshed every minute.
   useEffect(() => {
@@ -153,6 +159,8 @@ export function App() {
   if (loading) return <div className="center muted">Lädt …</div>;
   if (!me) return <Login onDone={load} brand={installBrand} />;
   const workspace = me.workspaces.find((w) => w.id === workspaceId);
+  // Switched to a workspace without SendX while its tab was open: show the inbox.
+  const page = view === "sendx" && !workspace?.sendx ? "inbox" : view;
 
   return (
     <div className="app">
@@ -173,13 +181,13 @@ export function App() {
           <span className="muted">{workspace?.name}</span>
         )}
         <nav>
-          <button className={view === "inbox" ? "tab active" : "tab"} onClick={() => { setOpenCase(null); setView("inbox"); }}>Posteingang</button>
-          <button className={view === "refunds" ? "tab active" : "tab"} onClick={() => setView("refunds")} title="Erstattungen, die in weclapp noch zu machen sind">
+          <button className={page === "inbox" ? "tab active" : "tab"} onClick={() => { setOpenCase(null); setView("inbox"); }}>Posteingang</button>
+          <button className={page === "refunds" ? "tab active" : "tab"} onClick={() => setView("refunds")} title="Erstattungen, die in weclapp noch zu machen sind">
             Erstattungen{refundsOpen ? <span className="count" aria-label={`${refundsOpen} offen`}>{refundsOpen}</span> : null}
           </button>
-          <button className={view === "sendx" ? "tab active" : "tab"} onClick={() => setView("sendx")} title="DHL-Label aus plentymarkets erstellen und an den Logistiker schicken">SendX</button>
-          <button className={view === "report" ? "tab active" : "tab"} onClick={() => setView("report")}>Auswertung</button>
-          <button className={view === "settings" ? "tab active" : "tab"} onClick={() => setView("settings")}>Einstellungen</button>
+          {workspace?.sendx && <button className={page === "sendx" ? "tab active" : "tab"} onClick={() => setView("sendx")} title="DHL-Label aus plentymarkets erstellen und an den Logistiker schicken">SendX</button>}
+          <button className={page === "report" ? "tab active" : "tab"} onClick={() => setView("report")}>Auswertung</button>
+          <button className={page === "settings" ? "tab active" : "tab"} onClick={() => setView("settings")}>Einstellungen</button>
         </nav>
         <span className={me.sendMode === "enabled" ? "pill warn" : "pill muted"} title="Installationsweiter Versandmodus">
           {me.sendMode === "enabled" ? "Versand möglich (je Verbindung)" : "Nur Entwürfe"}
@@ -191,14 +199,14 @@ export function App() {
       {oauthNotice && <p className="notice" role="status">{oauthNotice} <button className="link" onClick={() => setOauthNotice(null)}>schließen</button></p>}
       {!workspace ? (
         <div className="center muted">Kein Arbeitsbereich zugeordnet.</div>
-      ) : view === "inbox" ? (
+      ) : page === "inbox" ? (
         <Inbox workspaceId={workspace.id} role={workspace.role} openCase={openCase} />
-      ) : view === "refunds" ? (
+      ) : page === "refunds" ? (
         <Refunds workspaceId={workspace.id} role={workspace.role} onCounts={setRefundsOpen}
           onOpenCase={(id) => { setOpenCase((o) => ({ id, n: (o?.n ?? 0) + 1 })); setView("inbox"); }} />
-      ) : view === "sendx" ? (
+      ) : page === "sendx" ? (
         <SendX workspaceId={workspace.id} role={workspace.role} />
-      ) : view === "report" ? (
+      ) : page === "report" ? (
         <Report workspaceId={workspace.id} />
       ) : (
         <Settings workspaceId={workspace.id} role={workspace.role} />
