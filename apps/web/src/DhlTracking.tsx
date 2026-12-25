@@ -3,14 +3,13 @@ import { api, fmtDate } from "./api.ts";
 import { carrierChip, carrierLabel, type CarrierTrackingResult, type ParcelTarget } from "../../../packages/core/carrier-tracking.ts";
 
 type Settings =
-  | { configured: false; operatorKey: boolean; allCarriers: boolean }
-  | { configured: true; operatorKey: boolean; allCarriers: boolean; useOperatorKey: boolean; keyHint: string | null; status: string; lastCheckedAt: string | null; lastError: string | null };
+  | { configured: false; operatorKey: boolean; carriers: Array<"ups" | "gls"> }
+  | { configured: true; operatorKey: boolean; carriers: Array<"ups" | "gls">; useOperatorKey: boolean; keyHint: string | null; status: string; lastCheckedAt: string | null; lastError: string | null };
 
 const TONE: Record<string, string> = { good: "ok", warn: "warn", bad: "bad", neutral: "muted" };
 
 /**
- * Settings card "Sendungsverfolgung": DHL directly and every other parcel service
- * through 17TRACK. When the installation provides the keys, the merchant enters
+ * Settings card "Sendungsverfolgung": DHL, UPS and GLS, each asked directly. When the installation provides the keys, the merchant enters
  * nothing; the card only says it is on and offers a test. Without the
  * installation's DHL key (self-hosted) an own DHL key can be entered; a stored own
  * key is shown only as "••••abcd" and can be replaced after clicking "Ändern".
@@ -38,7 +37,7 @@ export function DhlTrackingCard({ base, owner }: { base: string; owner: boolean 
   if (!data) return null;
   const ownKey = data.configured && !data.useOperatorKey;
   const dhlOn = data.configured ? data.status !== "error" : data.operatorKey;
-  const active = dhlOn || data.allCarriers;
+  const active = dhlOn || data.carriers.length > 0;
   const failed = data.configured && data.status === "error";
   const pill = failed ? { cls: "pill bad", label: "Fehler" } : active ? { cls: "pill ok", label: "Aktiv" } : { cls: "pill muted", label: "Nicht eingerichtet" };
   const test = async () => {
@@ -47,9 +46,9 @@ export function DhlTrackingCard({ base, owner }: { base: string; owner: boolean 
       const r = await api<{ ok: boolean; detail: string }>("POST", `${base}/dhl-tracking/check`);
       parts.push(`DHL: ${r.ok ? "in Ordnung" : "fehlgeschlagen"} – ${r.detail}`);
     }
-    if (data.allCarriers) {
-      const r = await api<{ ok: boolean; detail: string }>("POST", `${base}/tracking-other/check`);
-      parts.push(`Andere Paketdienste: ${r.ok ? "in Ordnung" : "fehlgeschlagen"} – ${r.detail}`);
+    for (const c of data.carriers) {
+      const r = await api<{ ok: boolean; detail: string }>("POST", `${base}/tracking/${c}/check`);
+      parts.push(`${c.toUpperCase()}: ${r.ok ? "in Ordnung" : "fehlgeschlagen"} – ${r.detail}`);
     }
     return parts.join(" · ");
   };
@@ -58,7 +57,7 @@ export function DhlTrackingCard({ base, owner }: { base: string; owner: boolean 
       <div className="setup-head">
         <div>
           <h3 className="setup-name">Sendungsverfolgung</h3>
-          <div className="muted small">DHL und alle anderen Paketdienste · im Fall sehen, ob das Paket angekommen ist</div>
+          <div className="muted small">DHL, UPS und GLS · im Fall sehen, ob das Paket angekommen ist</div>
         </div>
         <span className={pill.cls}>{pill.label}</span>
       </div>
@@ -67,7 +66,8 @@ export function DhlTrackingCard({ base, owner }: { base: string; owner: boolean 
       {notice && <p className="notice ok small">{notice}</p>}
       <div className="facts">
         <div className="kv"><span>DHL</span>{ownKey ? <span>eigener API-Key <code>{data.keyHint}</code></span> : <span>{data.operatorKey ? "über SupportX" : "nicht eingerichtet"}</span>}</div>
-        <div className="kv"><span>DPD, GLS, Hermes, UPS, Post …</span><span>{data.allCarriers ? "über SupportX (17TRACK)" : "in dieser Installation nicht eingerichtet"}</span></div>
+        <div className="kv"><span>UPS</span><span>{data.carriers.includes("ups") ? "über SupportX" : "nicht eingerichtet"}</span></div>
+        <div className="kv"><span>GLS</span><span>{data.carriers.includes("gls") ? "über SupportX" : "nicht eingerichtet"}</span></div>
         {data.configured && data.lastCheckedAt && <div className="kv"><span>Geprüft</span><span>{fmtDate(data.lastCheckedAt)}</span></div>}
       </div>
       {data.configured && data.lastError && <p className="notice bad small">{data.lastError}</p>}
@@ -106,7 +106,7 @@ interface Tracking {
 
 /**
  * Case card: the carrier's own status per parcel (weclapp deliveries and numbers
- * the customer wrote), DHL directly, other parcel services through 17TRACK. Opening
+ * the customer wrote), asked directly at DHL, UPS or GLS. Opening
  * the case asks only for numbers without a fresh answer; "Neu abrufen" asks again.
  */
 export function ParcelTrackingCard({ base, caseId, refreshKey, canEdit }: { base: string; caseId: string; refreshKey: string; canEdit: boolean }) {
@@ -169,7 +169,7 @@ export function ParcelTrackingCard({ base, caseId, refreshKey, canEdit }: { base
       {data?.connected && canEdit && (
         <button disabled={busy} onClick={() => void fetchStatus(true)} title="Fragt den Status beim Paketdienst neu ab (nur lesend, höchstens alle 5 Minuten je Nummer).">{busy ? "Fragt ab …" : "Neu abrufen"}</button>
       )}
-      <p className="muted small">Status, wie der Paketdienst ihn meldet (DHL direkt, andere über 17TRACK). „Zugestellt“ heißt: der Paketdienst hat die Zustellung gescannt.</p>
+      <p className="muted small">Status, wie der Paketdienst ihn meldet (DHL, UPS und GLS direkt beim Paketdienst; DPD und Hermes geben den Status nur ihren Vertragskunden). „Zugestellt“ heißt: der Paketdienst hat die Zustellung gescannt.</p>
     </section>
   );
 }

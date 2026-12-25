@@ -1,9 +1,10 @@
-import { carrierFacts, needsFetch, parcelTargets, type CarrierTrackingResult, type ParcelTarget, type TrackingSource } from "../core/carrier-tracking.ts";
+import { CARRIER_NAME, carrierFacts, mayBeGls, needsFetch, parcelTargets, type CarrierTrackingResult, type ParcelTarget, type TrackingSource } from "../core/carrier-tracking.ts";
 import type { AllowedFact, OrderRecord } from "../core/contracts.ts";
 import { DhlTrackingClient } from "../connectors/dhl/tracking.ts";
+import { GlsTrackingClient } from "../connectors/gls/tracking.ts";
 import { HttpError } from "../connectors/http.ts";
-import { Track17Client } from "../connectors/track17/tracking.ts";
-import { operatorDhlKey, operatorTrack17Key } from "../storage/config.ts";
+import { UpsTrackingClient } from "../connectors/ups/tracking.ts";
+import { operatorCarrierApp, operatorDhlKey } from "../storage/config.ts";
 import { many, one, withTx, type Queryable } from "../storage/db.ts";
 import { audit } from "./audit.ts";
 import { requireRole, ServiceError, type Actor, type AppContext } from "./context.ts";
@@ -11,12 +12,14 @@ import { requireRole, ServiceError, type Actor, type AppContext } from "./contex
 /**
  * Parcel status in the case. Read only: SupportX asks the carrier for the status
  * of parcel numbers it already has (weclapp deliveries, numbers the customer
- * wrote) and keeps the last answer per number. DHL numbers go to DHL; every other
- * parcel service (and DHL numbers DHL does not know) goes to 17TRACK. Nothing is
- * sent but the number and, for more details, the recipient's postal code from weclapp.
+ * wrote) and keeps the last answer per number. Each parcel service is asked
+ * directly through its own free API: DHL, UPS, GLS (a numeric number DHL does not
+ * know is tried at GLS too). DPD and Hermes give parcel status only to their
+ * contract customers and are not asked. Nothing is sent but the number and, for
+ * DHL details, the recipient's postal code from weclapp.
  *
  * Merchants enter nothing for this: when the installation's operator set
- * DHL_API_KEY / TRACK17_API_KEY, every workspace uses them. An own DHL key in the
+ * DHL_API_KEY / UPS_CLIENT_* / GLS_CLIENT_*, every workspace uses them. An own DHL key in the
  * settings stays possible for self-hosted installations without the operator key.
  */
 
@@ -49,16 +52,27 @@ async function dhlAccess(ctx: AppContext, q: Queryable, workspaceId: string): Pr
   return { workspace_id: workspaceId, secret_id: null, key_hint: null, operator_key: true, api_url: ctx.config.DHL_TRACKING_API_URL ?? null, status: "configured", last_checked_at: null, last_error: null, implicit: true };
 }
 
-export const TRACK17_REFUSED = "17TRACK lehnt den Zugang dieser Installation ab. Bitte den Betreiber fragen.";
+export function carrierRefused(carrier: "ups" | "gls"): string {
+  return `${CARRIER_NAME[carrier]} lehnt den Zugang dieser Installation ab. Bitte den Betreiber fragen.`;
+}
 
-function track17Client(ctx: AppContext): Track17Client | null {
-  const apiKey = operatorTrack17Key(ctx.config);
-  if (!apiKey) return null;
+type OtherClient = UpsTrackingClient | GlsTrackingClient;
+
+/** The installation's UPS or GLS client, or null when the operator did not set it up. */
+function otherClient(ctx: AppContext, carrier: "ups" | "gls"): OtherClient | null {
+  const app = operatorCarrierApp(ctx.config, carrier);
+  if (!app) return null;
   try {
-    return new Track17Client({ apiKey, apiUrl: ctx.config.TRACK17_API_URL, allowTestEndpoints: ctx.config.ALLOW_TEST_ENDPOINTS });
+    const common = { ...app, allowTestEndpoints: ctx.config.ALLOW_TEST_ENDPOINTS };
+    return carrier === "ups" ? new UpsTrackingClient({ ...common, apiUrl: ctx.config.UPS_API_URL }) : new GlsTrackingClient({ ...common, apiUrl: ctx.config.GLS_API_URL });
   } catch {
     return null;
   }
+}
+
+/** UPS / GLS that this installation can ask. */
+export function otherCarriers(ctx: AppContext): Array<"ups" | "gls"> {
+  return (["ups", "gls"] as const).filter((c) => operatorCarrierApp(ctx.config, c) !== null);
 }
 
 export const DHL_OPERATOR_KEY_MISSING = "Der DHL-Zugang dieser Installation fehlt (DHL_API_KEY). Bitte den Betreiber fragen oder einen eigenen API-Key eintragen.";
@@ -87,17 +101,17 @@ function keyHint(key: string): string {
 
 /**
  * Settings view: an own key only as "••••abcd", the installation's key not at all.
- * `operatorKey` / `allCarriers`: the installation provides DHL / 17TRACK, so the
+ * `operatorKey` / `carriers`: the installation provides DHL / UPS, GLS, so the
  * merchant has nothing to enter.
  */
 export async function getDhlSettings(ctx: AppContext, actor: Actor) {
   const row = await loadConnection(ctx.db, actor.workspaceId);
   const operatorKey = operatorDhlKey(ctx.config) !== null;
-  const allCarriers = operatorTrack17Key(ctx.config) !== null;
-  if (!row) return { configured: false as const, operatorKey, allCarriers };
+  const carriers = otherCarriers(ctx);
+  if (!row) return { configured: false as const, operatorKey, carriers };
   const missing = row.operator_key && !operatorKey;
   return {
-    configured: true as const, operatorKey, allCarriers, useOperatorKey: row.operator_key, keyHint: row.key_hint,
+    configured: true as const, operatorKey, carriers, useOperatorKey: row.operator_key, keyHint: row.key_hint,
     status: missing ? "error" : row.status, lastCheckedAt: row.last_checked_at, lastError: missing ? DHL_OPERATOR_KEY_MISSING : row.last_error,
   };
 }
@@ -150,19 +164,19 @@ export async function checkDhlConnection(ctx: AppContext, actor: Actor): Promise
   return result;
 }
 
-/** "Verbindung testen" for the other parcel services (17TRACK key of the installation). Registers nothing. */
-export async function checkTrack17(ctx: AppContext, actor: Actor): Promise<{ ok: boolean; detail: string }> {
+/** "Verbindung testen" for UPS or GLS (the installation's app): only the token request, no parcel. */
+export async function checkOtherCarrier(ctx: AppContext, actor: Actor, carrier: "ups" | "gls"): Promise<{ ok: boolean; detail: string }> {
   requireRole(actor, ["owner"]);
-  const client = track17Client(ctx);
-  if (!client) throw new ServiceError(404, "NOT_FOUND", "Für diese Installation ist keine Sendungsverfolgung für weitere Paketdienste eingerichtet (TRACK17_API_KEY).");
+  const client = otherClient(ctx, carrier);
+  if (!client) throw new ServiceError(404, "NOT_FOUND", `Für diese Installation ist keine Sendungsverfolgung für ${CARRIER_NAME[carrier]} eingerichtet.`);
   const result = await client.checkAccess();
-  return result.ok ? result : { ok: false, detail: /lehnt den Zugang ab/.test(result.detail) ? TRACK17_REFUSED : result.detail };
+  return result.ok ? result : { ok: false, detail: /lehnt die Zugangsdaten ab/.test(result.detail) ? carrierRefused(carrier) : result.detail };
 }
 
 // ---------------------------------------------------------------------------
 // In the case
 
-async function caseTargets(q: Queryable, workspaceId: string, conversationId: string, allCarriers: boolean): Promise<ParcelTarget[]> {
+async function caseTargets(q: Queryable, workspaceId: string, conversationId: string, carriers: ReadonlyArray<TrackingSource>): Promise<ParcelTarget[]> {
   if (!/^[0-9a-f-]{36}$/i.test(conversationId)) throw new ServiceError(404, "NOT_FOUND", "Fall nicht gefunden.");
   const conv = await one<{ order_references: unknown }>(q, "SELECT order_references FROM conversations WHERE workspace_id = $1 AND id = $2", [workspaceId, conversationId]);
   if (!conv) throw new ServiceError(404, "NOT_FOUND", "Fall nicht gefunden.");
@@ -170,7 +184,7 @@ async function caseTargets(q: Queryable, workspaceId: string, conversationId: st
   const refs = Array.isArray(conv.order_references) ? (conv.order_references as Array<{ value?: unknown; kind?: unknown }>) : [];
   const customer = refs.filter((r) => r.kind === "tracking_number" && typeof r.value === "string").map((r) => r.value as string);
   const labels = await many<{ shipment_no: string }>(q, "SELECT shipment_no FROM return_labels WHERE workspace_id = $1 AND conversation_id = $2 AND carrier = 'dhl' AND NOT sandbox ORDER BY created_at", [workspaceId, conversationId]);
-  return parcelTargets(link?.snapshot ?? null, customer, labels.map((l) => l.shipment_no), { allCarriers });
+  return parcelTargets(link?.snapshot ?? null, customer, labels.map((l) => l.shipment_no), { carriers });
 }
 
 /** Stored answers, keyed "<carrier>:<number>". */
@@ -184,13 +198,12 @@ async function storedResults(q: Queryable, workspaceId: string, numbers: Readonl
   return new Map(rows.map((r) => [`${r.carrier}:${r.tracking_number}`, r.result]));
 }
 
-/** The answer shown for a parcel: DHL's for DHL numbers, 17TRACK's when DHL does not know it or for other carriers. */
+/** The answer shown for a parcel: its carrier's; for a number DHL does not know, GLS's when GLS has it. */
 function shown(stored: Map<string, CarrierTrackingResult>, t: ParcelTarget): CarrierTrackingResult | undefined {
-  const dhl = stored.get(`dhl:${t.trackingNumber}`);
-  const other = stored.get(`17track:${t.trackingNumber}`);
-  if (!t.dhl) return other ?? dhl;
-  if (dhl && dhl.state === "not_found" && other) return other;
-  return dhl ?? other;
+  const own = stored.get(`${t.carrier}:${t.trackingNumber}`);
+  const gls = mayBeGls(t) ? stored.get(`gls:${t.trackingNumber}`) : undefined;
+  if (gls && gls.state === "found" && (!own || own.state !== "found")) return gls;
+  return own ?? gls;
 }
 
 export interface CaseParcelTracking {
@@ -209,14 +222,10 @@ export interface CaseParcelTracking {
  */
 export async function trackCaseParcels(ctx: AppContext, actor: Actor, conversationId: string, opts: { force?: boolean } = {}): Promise<CaseParcelTracking> {
   requireRole(actor, ["owner", "agent", "viewer"]);
-  const targets = await caseTargets(ctx.db, actor.workspaceId, conversationId, operatorTrack17Key(ctx.config) !== null);
+  const targets = await caseTargets(ctx.db, actor.workspaceId, conversationId, otherCarriers(ctx));
   return trackParcels(ctx, actor.workspaceId, targets, { force: !!opts.force && actor.type === "user" });
 }
 
-/** Whether this installation tracks other parcel services too (17TRACK); for building targets elsewhere. */
-export function tracksAllCarriers(ctx: AppContext): boolean {
-  return operatorTrack17Key(ctx.config) !== null;
-}
 
 /**
  * Status of given parcel numbers, with the same cache and limits as the case view.
@@ -224,13 +233,13 @@ export function tracksAllCarriers(ctx: AppContext): boolean {
  */
 export async function trackParcels(ctx: AppContext, ws: string, targets: ReadonlyArray<ParcelTarget>, opts: { force?: boolean } = {}): Promise<CaseParcelTracking> {
   const dhlRow = await dhlAccess(ctx, ctx.db, ws);
-  const t17 = track17Client(ctx);
+  const others = { ups: otherClient(ctx, "ups"), gls: otherClient(ctx, "gls") };
   const stored = await storedResults(ctx.db, ws, targets.map((t) => t.trackingNumber));
-  const view = (extra: { limited?: boolean } = {}): CaseParcelTracking => ({ connected: !!dhlRow || !!t17, parcels: targets.map((target) => ({ target, result: shown(stored, target) })), ...(extra.limited ? { limited: true } : {}) });
-  if ((!dhlRow && !t17) || targets.length === 0) return view();
+  const view = (extra: { limited?: boolean } = {}): CaseParcelTracking => ({ connected: !!dhlRow || !!others.ups || !!others.gls, parcels: targets.map((target) => ({ target, result: shown(stored, target) })), ...(extra.limited ? { limited: true } : {}) });
+  if ((!dhlRow && !others.ups && !others.gls) || targets.length === 0) return view();
 
   const now = ctx.now();
-  const limited = { dhl: false, "17track": false };
+  const limited: Record<TrackingSource, boolean> = { dhl: false, ups: false, gls: false };
   let dhlClient: DhlTrackingClient | null = null;
 
   const save = async (carrier: TrackingSource, t: ParcelTarget, result: CarrierTrackingResult) => {
@@ -253,7 +262,7 @@ export async function trackParcels(ctx: AppContext, ws: string, targets: Readonl
         dhlClient ??= await clientFor(ctx, ctx.db, dhlRow!);
         result = await dhlClient.track(t.trackingNumber, { postalCode: t.postalCode, now });
       } else {
-        result = await t17!.track(t.trackingNumber, { postalCode: t.postalCode, now });
+        result = await others[carrier]!.track(t.trackingNumber, { now });
       }
     } catch (error) {
       if (error instanceof HttpError && error.status === 429) {
@@ -262,7 +271,7 @@ export async function trackParcels(ctx: AppContext, ws: string, targets: Readonl
       }
       const refused = error instanceof HttpError && (error.status === 401 || error.status === 403);
       const message = !refused ? (error as Error).message
-        : carrier === "17track" ? TRACK17_REFUSED
+        : carrier !== "dhl" ? carrierRefused(carrier)
         : dhlRow!.operator_key ? DHL_OPERATOR_KEY_REFUSED : "DHL lehnt den API-Key ab. Bitte in den Einstellungen unter „Sendungsverfolgung“ prüfen.";
       if (refused && carrier === "dhl" && !dhlRow!.implicit) {
         await ctx.db.query("UPDATE dhl_tracking_connections SET status = 'error', last_error = $2, last_checked_at = now() WHERE workspace_id = $1", [ws, message]);
@@ -278,21 +287,21 @@ export async function trackParcels(ctx: AppContext, ws: string, targets: Readonl
   };
 
   for (const t of targets) {
-    if (t.dhl && dhlRow) {
-      await fetchOne("dhl", t);
-      // A number DHL does not know may belong to another parcel service (numeric DPD/GLS numbers look like DHL's).
-      if (t17 && t.origin !== "return_label" && stored.get(`dhl:${t.trackingNumber}`)?.state === "not_found") await fetchOne("17track", t);
-    } else if (t17) {
-      await fetchOne("17track", t);
+    if (t.carrier === "dhl") {
+      if (dhlRow) await fetchOne("dhl", t);
+      // GLS parcel numbers look like DHL's: try GLS when DHL does not know the number (or there is no DHL access).
+      if (others.gls && mayBeGls(t) && (!dhlRow || stored.get(`dhl:${t.trackingNumber}`)?.state === "not_found")) await fetchOne("gls", t);
+    } else if (others[t.carrier]) {
+      await fetchOne(t.carrier, t);
     }
   }
-  return view({ limited: limited.dhl || limited["17track"] });
+  return view({ limited: limited.dhl || limited.ups || limited.gls });
 }
 
 /** Facts from the stored carrier answers of a case, for drafts (no call to any carrier). */
 export async function caseCarrierFacts(q: Queryable, workspaceId: string, conversationId: string): Promise<AllowedFact[]> {
-  // Any stored answer counts here, also from 17TRACK: the facts only cite what a carrier said.
-  const targets = await caseTargets(q, workspaceId, conversationId, true).catch(() => [] as ParcelTarget[]);
+  // Any stored answer counts here: the facts only cite what a carrier said.
+  const targets = await caseTargets(q, workspaceId, conversationId, ["ups", "gls"]).catch(() => [] as ParcelTarget[]);
   if (targets.length === 0) return [];
   const stored = await storedResults(q, workspaceId, targets.map((t) => t.trackingNumber));
   return carrierFacts(targets.flatMap((target) => {

@@ -129,9 +129,10 @@ Alle drei kommen per Schnittstelle, nicht per Mail. Mails der Marktplätze sind 
    - **Ein Schlüssel für alle Händler (empfohlen):** den API-Key (nicht das API-Secret) einmal in `.env` setzen (`DHL_API_KEY`) und SupportX neu starten. Er bleibt auf dem Server und wird nie angezeigt. Der Händler muss für die Sendungsverfolgung nichts eintragen; beim *DHL-Retourenlabel* trägt er seinen Zugang zum DHL-Geschäftskundenportal und die Empfänger-ID ein. Das Tageslimit bei DHL (anfangs 250 Abrufe) gilt dann für alle Händler zusammen; mehr über „Request upgrade“ im Portal.
    - **Eigener Schlüssel je Händler:** ohne diesen Wert trägt der Inhaber den API-Key in den Einstellungen ein. Schon eingetragene eigene Schlüssel gelten weiter.
 
-**Andere Paketdienste (17TRACK)**
-1. Bei 17TRACK (api.17track.net) ein API-Konto anlegen und in der API-Konsole den *Security Key* kopieren.
-2. In `.env` `TRACK17_API_KEY=` setzen und SupportX neu starten. Danach verfolgt SupportX auch DPD, GLS, Hermes, UPS, Post und DHL-Nummern, die DHL nicht kennt; die Händler tragen nichts ein. Jede neue Sendungsnummer kostet 1 Einheit vom 17TRACK-Kontingent (neue Konten: einmalig 200 Nummern).
+**UPS und GLS (Sendungsstatus)**
+1. UPS: auf developer.ups.com kostenlos anmelden, eine App mit der Tracking-API anlegen, *Client ID* und *Client Secret* kopieren. In `.env` `UPS_CLIENT_ID=` und `UPS_CLIENT_SECRET=` setzen.
+2. GLS: im GLS Developer Portal (dev-portal.gls-group.net) ein Konto anlegen, eine App mit „Track & Trace V1“ anlegen, *Client ID* und *Client Secret* kopieren. In `.env` `GLS_CLIENT_ID=` und `GLS_CLIENT_SECRET=` setzen (500 Abrufe am Tag, mehr über GLS).
+3. SupportX neu starten. Die Händler tragen nichts ein. DPD und Hermes geben den Status nur ihren Vertragskunden und werden nicht abgefragt.
 
 **Automatik (Storno vor Versand, Erstattung unter Betragsgrenze)**
 Beide Schalter sind aus. Der Inhaber schaltet sie in den *Einstellungen* (Karten *Storno vor Versand* und *Erstattung unter Betragsgrenze*) ein, zuerst am besten auf „Automatisch ausführen, Antwort prüfe ich“. Storno braucht den weclapp-Schalter *Erstattungen aus dem Fall*, Erstattung den Amazon-Schalter *Erstattungen*. Nur Nachrichten nach dem Einschalten werden bearbeitet.

@@ -50,7 +50,7 @@ import { attachCaseInvoices, draftInvoiceReply, fetchCaseInvoices } from "../../
 import { deleteLogo, getLogo, logoVersion, previewDesign, resetDesign, saveDesign, saveLogo, workspaceTheme } from "../../packages/services/design.ts";
 import { writeDesignMd, type WorkspaceTheme } from "../../packages/core/design-md.ts";
 import { caseMarketplaceOrderInfo, checkOttoConnection, deleteOttoConnection, getOttoSettings, lookupCaseMarketplaceOrder, saveOttoConnection } from "../../packages/services/marketplace-orders.ts";
-import { checkDhlConnection, checkTrack17, deleteDhlConnection, getDhlSettings, saveDhlConnection, trackCaseParcels } from "../../packages/services/dhl-tracking.ts";
+import { checkDhlConnection, checkOtherCarrier, deleteDhlConnection, getDhlSettings, saveDhlConnection, trackCaseParcels } from "../../packages/services/dhl-tracking.ts";
 import {
   checkSendx, createSendxLabel, findSendxOrder, getSendxSettings, previewSendxMail, reconcileSendxMail, reconcileSendxShipment, removeSendxResendKey,
   saveSendxSettings, sendSendxMail, sendxLabelPdf, sendxOverview, saveSendxGel, removeSendxGel, checkSendxGel,
@@ -667,7 +667,10 @@ export async function buildServer(ctx: AppContext, opts: { logger?: boolean; eba
     return { ok: true };
   });
   app.post("/api/w/:ws/dhl-tracking/check", async (req) => checkDhlConnection(ctx, await actor(req)));
-  app.post("/api/w/:ws/tracking-other/check", async (req) => checkTrack17(ctx, await actor(req)));
+  app.post("/api/w/:ws/tracking/:carrier/check", async (req) => {
+    const { carrier } = z.object({ carrier: z.enum(["ups", "gls"]) }).parse(req.params);
+    return checkOtherCarrier(ctx, await actor(req), carrier);
+  });
   // DHL return labels (owner). User, password, key and receiver IDs are never returned.
   app.get("/api/w/:ws/dhl-returns", async (req) => getDhlReturnSettings(ctx, await actor(req)));
   app.put("/api/w/:ws/dhl-returns", async (req) => {
