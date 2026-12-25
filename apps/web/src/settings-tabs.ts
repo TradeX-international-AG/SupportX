@@ -3,6 +3,7 @@
 export const SETTINGS_TABS = [
   { id: "anbindungen", label: "Anbindungen" },
   { id: "marktplaetze", label: "Marktplätze" },
+  { id: "plugins", label: "Plugins" },
   { id: "system", label: "System" },
 ] as const;
 
@@ -26,6 +27,7 @@ export function tabAlerts(setups: { anbindungen: ReadonlyArray<{ error: string |
   return {
     anbindungen: setups.anbindungen.filter((s) => s.error).length,
     marktplaetze: setups.marktplaetze.filter((s) => s.error).length,
+    plugins: 0,
     system: 0,
   };
 }

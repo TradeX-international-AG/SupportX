@@ -1,6 +1,7 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { App } from "./App.tsx";
+import { portalKeyFromPath, ReturnPortalPage } from "./ReturnPortalPage.tsx";
 import "@fontsource/geist-sans/400.css";
 import "@fontsource/geist-sans/500.css";
 import "@fontsource/geist-sans/600.css";
@@ -16,9 +17,12 @@ function VersionStamp() {
   return <div className="version-stamp" title="Version dieser Installation">SupportX {r.version} · {d}.{m}.{y}</div>;
 }
 
+// The public return portal (plugin) needs no login and never loads the app.
+const portalKey = portalKeyFromPath(window.location.pathname);
+
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
-    <App />
+    {portalKey ? <ReturnPortalPage portalKey={portalKey} /> : <App />}
     <VersionStamp />
   </StrictMode>,
 );

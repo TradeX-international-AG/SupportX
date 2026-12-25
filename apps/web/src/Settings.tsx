@@ -5,6 +5,7 @@ import { AutoActionCards } from "./AutoActions.tsx";
 import { DhlReturnsCard } from "./DhlReturns.tsx";
 import { GelSettingsCard, SendxSettingsCard } from "./SendxSettings.tsx";
 import { PhoneHotlineCard } from "./PhoneHotline.tsx";
+import { PluginsTab } from "./Plugins.tsx";
 import { api, fmtDate, PLATFORM_LABEL, ROLE_HINT, ROLE_LABEL } from "./api.ts";
 import { INTENT_LABEL } from "./Inbox.tsx";
 import { DEADLINE_PLATFORMS, DEFAULT_REPLY_DEADLINES, MAX_DEADLINE_HOURS } from "../../../packages/core/deadline.ts";
@@ -43,7 +44,7 @@ interface SettingsData {
   catalog: Descriptor[]; ai: { provider: string; model: string; promptVersion: string }; sendMode: string; demoMode: boolean; ebayOperatorApp?: boolean;
 }
 
-const PLATFORMS = ALL_PLATFORMS.filter((p) => p !== "phone");
+const PLATFORMS = ALL_PLATFORMS.filter((p) => p !== "phone" && p !== "portal");
 const IMPL_LABEL: Record<string, string> = { implemented: "umgesetzt", via_microsoft_mail: "über Microsoft-Postfach", planned: "geplant" };
 const KIND_LABEL: Record<ChannelKind, string> = { microsoft_graph: "Microsoft-Postfach", ebay_messages: "eBay", kaufland_tickets: "Kaufland", mirakl_inbox: "Mirakl" };
 /** Name of the marketplace behind a connection (Mirakl connections: the operator, e.g. Douglas). */
@@ -250,6 +251,8 @@ export function Settings({ workspaceId, role }: { workspaceId: string; role: Rol
 
       <AmazonListingsCard base={base} owner={owner} />
       </>}
+
+      {tab === "plugins" && <PluginsTab base={base} owner={owner} erp={erpProvider} />}
 
       {tab === "system" && <>
       {owner && (

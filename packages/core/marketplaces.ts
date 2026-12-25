@@ -25,7 +25,9 @@ export type SourcePlatform =
   | "docmorris"
   | "shopify"
   /** A call to the phone hotline (voice agent); answered by a new mail to the address weclapp keeps for the order. */
-  | "phone";
+  | "phone"
+  /** A return registered on the return portal (plugin, #764F); answered by a new mail like a call. */
+  | "portal";
 
 export const MIRAKL_PLATFORMS = ["shop_apotheke", "douglas", "mediamarkt_saturn", "conrad", "decathlon"] as const;
 export type MiraklPlatform = (typeof MIRAKL_PLATFORMS)[number];
@@ -48,6 +50,7 @@ export const PLATFORM_NAMES: Readonly<Record<SourcePlatform, string>> = {
   docmorris: "DocMorris",
   shopify: "Shopify",
   phone: "Telefon",
+  portal: "Rückgabeportal",
 };
 
 export const ALL_PLATFORMS = Object.keys(PLATFORM_NAMES) as SourcePlatform[];
@@ -71,6 +74,7 @@ export const RELAY_PLATFORMS: ReadonlyArray<SourcePlatform> = ["amazon", "ebay",
 export const PLATFORM_MARKS: Readonly<Record<SourcePlatform, string | null>> = {
   email: null,
   phone: null,
+  portal: "RET",
   amazon: "AMZ",
   ebay: "eBay",
   kaufland: "KL",

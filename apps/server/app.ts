@@ -56,6 +56,8 @@ import {
   saveSendxSettings, sendSendxMail, sendxLabelPdf, sendxOverview, saveSendxGel, removeSendxGel, checkSendxGel,
 } from "../../packages/services/sendx.ts";
 import { attachReturnLabel, caseReturnLabels, checkDhlReturnConnection, createReturnLabel, deleteDhlReturnConnection, getDhlReturnSettings, previewReturnLabel, saveDhlReturnConnection } from "../../packages/services/dhl-returns.ts";
+import { listPlugins, setPluginEnabled } from "../../packages/services/plugins.ts";
+import { clientHash, getReturnPortalSettings, portalCheck, portalSubmit, publicPortalInfo, rotateReturnPortalKey, saveReturnPortalSettings } from "../../packages/services/return-portal.ts";
 import { createPhoneToken, deletePhoneConnection, getPhoneSettings, handlePhoneWebhook, phoneInvoiceRequest, phoneOrderStatus, savePhoneSettings, workspaceForToolToken } from "../../packages/services/phone.ts";
 import { AMAZON_CALLBACK_PATH, AMAZON_LOGIN_PATH, completeAmazonConsent, continueAmazonConsent, startAmazonConsent } from "../../packages/services/amazon-oauth.ts";
 import { checkAmazonListingConnection, closeAmazonOffer, deleteAmazonListingConnection, getAmazonListingSettings, lookupAmazonListing, renameAmazonAccount, saveAmazonListingConnection, setAmazonRefundsEnabled } from "../../packages/services/amazon-listings.ts";
@@ -938,6 +940,46 @@ export async function buildServer(ctx: AppContext, opts: { logger?: boolean; eba
     });
   });
 
+  // --- Plugins (#764F) ------------------------------------------------------------
+  app.get("/api/w/:ws/plugins", async (req) => ({ plugins: await listPlugins(ctx, await actor(req)) }));
+  app.post("/api/w/:ws/plugins/:id", async (req) => {
+    await setPluginEnabled(ctx, await actor(req), (req.params as { id: string }).id, parse(z.object({ enabled: z.boolean() }), req.body).enabled);
+    return { ok: true };
+  });
+  // Plugin "Rückgabeportal": settings (owner) and the public page's calls.
+  app.get("/api/w/:ws/return-portal", async (req) => getReturnPortalSettings(ctx, await actor(req)));
+  app.put("/api/w/:ws/return-portal", async (req) => {
+    const body = parse(z.object({ shopName: z.string().max(120).optional(), introText: z.string().max(1000).optional(), returnDays: z.number().int().optional(), allowExchange: z.boolean().optional() }), req.body);
+    await saveReturnPortalSettings(ctx, await actor(req), body);
+    return { ok: true };
+  });
+  app.post("/api/w/:ws/return-portal/key", async (req) => rotateReturnPortalKey(ctx, await actor(req)));
+  // Public, without session. Same-origin only (custom header, like the app's own calls);
+  // an unknown key and a switched-off plugin read the same.
+  const portalNotFound = { error: "NOT_FOUND", message: "Dieses Rückgabeportal gibt es nicht (mehr)." };
+  app.get("/portal/returns/:key", async (req, reply) => {
+    const info = await publicPortalInfo(ctx, (req.params as { key: string }).key);
+    return info ? reply.header("Cache-Control", "no-store").send(info) : reply.status(404).send(portalNotFound);
+  });
+  const portalPost = { bodyLimit: 32_000 };
+  app.post("/portal/returns/:key/check", portalPost, async (req, reply) => {
+    if (req.headers["x-supportx-request"] !== "1") return reply.status(403).send({ error: "CSRF", message: "Anfrage abgelehnt." });
+    const body = parse(z.object({ orderNumber: z.string().max(60), check: z.string().max(100) }), req.body);
+    const answer = await portalCheck(ctx, (req.params as { key: string }).key, clientHash(req.ip, ctx.now()), body);
+    return answer ? reply.header("Cache-Control", "no-store").send(answer) : reply.status(404).send(portalNotFound);
+  });
+  app.post("/portal/returns/:key/submit", portalPost, async (req, reply) => {
+    if (req.headers["x-supportx-request"] !== "1") return reply.status(403).send({ error: "CSRF", message: "Anfrage abgelehnt." });
+    const body = parse(z.object({
+      token: z.string().max(100),
+      items: z.array(z.object({ lineId: z.string().max(100), quantity: z.number().int(), reason: z.string().max(20), wish: z.string().max(20) })).max(50),
+      comment: z.string().max(4000).optional(),
+      email: z.string().max(254).optional(),
+    }), req.body);
+    const answer = await portalSubmit(ctx, (req.params as { key: string }).key, body as Parameters<typeof portalSubmit>[2]);
+    return answer ? reply.header("Cache-Control", "no-store").send(answer) : reply.status(404).send(portalNotFound);
+  });
+
   // --- Microsoft Graph change notifications (optional push trigger) -------------
   app.post("/webhooks/microsoft/:connectionId", async (req, reply) => {
     const query = req.query as { validationToken?: string };
@@ -959,7 +1001,7 @@ export async function buildServer(ctx: AppContext, opts: { logger?: boolean; eba
   if (existsSync(webDist)) {
     await app.register(fastifyStatic, { root: webDist, wildcard: false });
     app.setNotFoundHandler((req, reply) => {
-      if (req.url.startsWith("/api/") || req.url.startsWith("/webhooks/")) return reply.status(404).send({ error: "NOT_FOUND", message: "Nicht gefunden." });
+      if (req.url.startsWith("/api/") || req.url.startsWith("/webhooks/") || req.url.startsWith("/portal/")) return reply.status(404).send({ error: "NOT_FOUND", message: "Nicht gefunden." });
       return reply.sendFile("index.html");
     });
   }

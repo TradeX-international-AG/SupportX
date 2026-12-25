@@ -715,8 +715,12 @@ export async function dispatchOutbox(ctx: AppContext, workspaceId: string, outbo
       [workspaceId, row.in_reply_to_message_id],
     );
     // A phone case has no mail to reply to: a new mail to the address weclapp keeps for the order.
-    const newMail = inbound!.source_platform === "phone" && inbound!.customer_address ? { to: inbound!.customer_address, subject: /Bestellung (\S+)/.exec(inbound!.subject) ? `Ihre Bestellung ${/Bestellung (\S+)/.exec(inbound!.subject)![1]}` : "Ihr Anruf bei uns" } : undefined;
-    return { row, inboundExternalId: inbound!.external_message_id, threadKey: inbound!.external_thread_key, newMail, phone: inbound!.source_platform === "phone" };
+    // A portal registration likewise: a new mail to the address the case names.
+    const orderNo = /Bestellung (\S+)/.exec(inbound!.subject)?.[1];
+    const newMail = inbound!.source_platform === "phone" && inbound!.customer_address ? { to: inbound!.customer_address, subject: orderNo ? `Ihre Bestellung ${orderNo}` : "Ihr Anruf bei uns" }
+      : inbound!.source_platform === "portal" && inbound!.customer_address ? { to: inbound!.customer_address, subject: orderNo ? `Ihre Rücksendung zu Bestellung ${orderNo}` : "Ihre Rücksendung" }
+      : undefined;
+    return { row, inboundExternalId: inbound!.external_message_id, threadKey: inbound!.external_thread_key, newMail, phone: inbound!.source_platform === "phone" || inbound!.source_platform === "portal", portal: inbound!.source_platform === "portal" };
   });
   if (!reserved) return "skipped";
 
@@ -731,7 +735,7 @@ export async function dispatchOutbox(ctx: AppContext, workspaceId: string, outbo
   }
   try {
     if (!outcome && reserved.phone && (!reserved.newMail || connection.kind !== "microsoft_graph")) {
-      outcome = { state: "rejected", error: "Für diesen Anruf ist keine Mailadresse aus weclapp hinterlegt; es wurde nichts verschickt.", retryable: false };
+      outcome = { state: "rejected", error: reserved.portal ? "Für diese Rücksendung ist keine Mailadresse hinterlegt; es wurde nichts verschickt." : "Für diesen Anruf ist keine Mailadresse aus weclapp hinterlegt; es wurde nichts verschickt.", retryable: false };
     }
     if (!outcome) outcome = await (await channelFor(ctx, ctx.db, connection)).sendReply({ inReplyToExternalId: reserved.inboundExternalId, externalThreadKey: reserved.threadKey, bodyText: reserved.row.body, outboxMarker: outboxId, ...(attachments.length ? { attachments } : {}), ...(reserved.newMail ? { newMail: reserved.newMail } : {}) });
   } catch (error) {
