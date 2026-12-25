@@ -35,6 +35,12 @@ const schema = z.object({
   // Tracking – Unified" and "Parcel DE Returns"). Set it and merchants need no own key;
   // for return labels they enter only their DHL business customer login.
   DHL_API_KEY: z.string().trim().regex(/^[A-Za-z0-9_-]{16,128}$/, "16–128 Zeichen, nur Buchstaben, Ziffern, _ und - (der API-Key, nicht das API-Secret)").optional(),
+  // 17TRACK security key of this installation's operator: parcel status of every other
+  // parcel service (DPD, GLS, Hermes, UPS …) in the case, without anything to enter for merchants.
+  TRACK17_API_KEY: z.string().trim().regex(/^[A-Za-z0-9_-]{16,128}$/, "16–128 Zeichen, nur Buchstaben, Ziffern, _ und -").optional(),
+  // Test doubles only (with ALLOW_TEST_ENDPOINTS): other addresses for the tracking APIs.
+  TRACK17_API_URL: z.string().url().optional(),
+  DHL_TRACKING_API_URL: z.string().url().optional(),
   // Amazon SP-API app of this installation's operator (Solution Provider Portal: app ID,
   // LWA client ID and secret). Set all three and merchants only click "Bei Amazon
   // anmelden"; without them every merchant enters an own app in the settings.
@@ -79,6 +85,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
 export function operatorEbayApp(config: Pick<AppConfig, "EBAY_CLIENT_ID" | "EBAY_CLIENT_SECRET" | "EBAY_RU_NAME">): { clientId: string; clientSecret: string; ruName: string } | null {
   if (!config.EBAY_CLIENT_ID || !config.EBAY_CLIENT_SECRET || !config.EBAY_RU_NAME) return null;
   return { clientId: config.EBAY_CLIENT_ID, clientSecret: config.EBAY_CLIENT_SECRET, ruName: config.EBAY_RU_NAME };
+}
+
+/** The operator's 17TRACK key, or null. Server only, never sent to the browser. */
+export function operatorTrack17Key(config: Pick<AppConfig, "TRACK17_API_KEY">): string | null {
+  return config.TRACK17_API_KEY ?? null;
 }
 
 /** The operator's DHL API key, or null when merchants bring their own. Server only, never sent to the browser. */

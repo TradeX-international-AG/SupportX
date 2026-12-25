@@ -1,3 +1,4 @@
+import { AUTO_RESOLVED_LABEL } from "../../../packages/core/auto-actions.ts";
 import { useEffect, useState } from "react";
 import { api, PLATFORM_LABEL } from "./api.ts";
 import { OUTCOME_LABEL } from "./CaseView.tsx";
@@ -9,6 +10,7 @@ interface ReportData {
   byTopic: Record<string, number>;
   byPlatform: Record<string, number>;
   outcomes: Record<string, number>;
+  autoResolved?: { cases: number; percent: number | null; byKind: Record<string, number> };
   firstReply: { answered: number; medianHours: number | null; withDeadline: number; inTime: number; overdueOpen: number };
   articles: Array<{ article: string; number: string | null; total: number; byTopic: Record<string, number> }>;
 }
@@ -54,6 +56,13 @@ export function Report({ workspaceId }: { workspaceId: string }) {
             <div className="kv"><span>In der Frist beantwortet</span><span>{data.firstReply.withDeadline ? `${data.firstReply.inTime} von ${data.firstReply.withDeadline} (${Math.round((data.firstReply.inTime / data.firstReply.withDeadline) * 100)} %)` : "keine Frist eingestellt"}</span></div>
             <div className="kv"><span>Überfällig und noch offen</span><span className={data.firstReply.overdueOpen ? "state bad" : ""}>{data.firstReply.overdueOpen}</span></div>
             <p className="muted small">Zählt Antworten über SupportX und Antworten aus Seller Central (Amazons Kopie). „In der Frist“ zählt beantwortete Fälle und solche, deren Frist schon abgelaufen ist. Frist laut Einstellungen.</p>
+          </section>
+          <section className="card">
+            <h3>Automatisch gelöst</h3>
+            <div className="kv"><span>Ohne Mitarbeiter erledigt</span><strong>{data.autoResolved?.percent === null || !data.autoResolved ? "–" : `${data.autoResolved.percent} %`}</strong></div>
+            <p className="muted">{data.autoResolved?.cases ?? 0} von {data.cases} Kundenanfragen.</p>
+            <Counts data={data.autoResolved?.byKind ?? {}} labels={AUTO_RESOLVED_LABEL} />
+            <p className="muted small">Zählt Fälle, die eine Automatik beantwortet oder erledigt hat (Paketstatus, Rechnung, Storno vor Versand, Erstattung unter Grenze) und auf die danach niemand antworten musste. Antwortet eine Person später, zählt der Fall nicht mehr. Die Automatiken schaltet der Inhaber in den Einstellungen ein.</p>
           </section>
           <section className="card">
             <h3>Anliegen</h3>

@@ -9,7 +9,8 @@ const PROBLEM_TOPICS = ["damaged_item", "wrong_item", "return_request"] as const
 /**
  * Evaluation over the last N days, from SupportX's own data (no AI, no outside calls):
  * cases per topic and platform, first reply time and deadline kept, what was done
- * afterwards, and which weclapp articles cause damage, wrong-item and return cases.
+ * afterwards, the share solved automatically (no person had to answer), and which
+ * weclapp articles cause damage, wrong-item and return cases.
  */
 export async function supportReport(ctx: AppContext, actor: Actor, days: number) {
   requireRole(actor, ["owner", "agent", "viewer"]);
@@ -19,15 +20,15 @@ export async function supportReport(ctx: AppContext, actor: Actor, days: number)
 
   // First customer message per case in the period, and our first answer after it
   // (sent from SupportX, or Amazon's copy of a reply written in Seller Central).
-  const replies = await many<{ id: string; source_platform: string; topic: string | null; outcome: string | null; first_in: Date; first_out: Date | null; hours: number | null }>(
+  const replies = await many<{ id: string; source_platform: string; topic: string | null; outcome: string | null; auto_resolved_by: string | null; first_in: Date; first_out: Date | null; hours: number | null }>(
     ctx.db,
     `WITH firsts AS (
-       SELECT c.id, c.source_platform, c.topic, c.outcome, c.customer_address, c.order_references, min(m.received_at) AS first_in
+       SELECT c.id, c.source_platform, c.topic, c.outcome, c.auto_resolved_by, c.customer_address, c.order_references, min(m.received_at) AS first_in
          FROM conversations c JOIN messages m ON m.workspace_id = c.workspace_id AND m.conversation_id = c.id
         WHERE c.workspace_id = $1 AND c.category = 'support' AND m.direction = 'inbound' AND m.kind = 'customer'
         GROUP BY c.id
        HAVING min(m.received_at) >= $2)
-     SELECT f.id, f.source_platform, f.topic, f.outcome, f.first_in, x.first_out,
+     SELECT f.id, f.source_platform, f.topic, f.outcome, f.auto_resolved_by, f.first_in, x.first_out,
             (SELECT nullif((w.reply_deadlines->>f.source_platform)::int, 0) FROM workspaces w WHERE w.id = $1) AS hours
        FROM firsts f
        LEFT JOIN LATERAL (
@@ -87,6 +88,12 @@ export async function supportReport(ctx: AppContext, actor: Actor, days: number)
     byTopic: tally((r) => r.topic ?? "other"),
     byPlatform: tally((r) => r.source_platform),
     outcomes: tally((r) => r.outcome),
+    // Solved without a person: an automation answered or acted and nobody had to answer afterwards.
+    autoResolved: {
+      cases: replies.filter((r) => r.auto_resolved_by).length,
+      percent: replies.length ? Math.round((replies.filter((r) => r.auto_resolved_by).length / replies.length) * 100) : null,
+      byKind: tally((r) => r.auto_resolved_by),
+    },
     firstReply: {
       answered: answered.length,
       medianHours: durations.length ? round1(median(durations)) : null,

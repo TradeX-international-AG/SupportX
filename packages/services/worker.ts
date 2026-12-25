@@ -1,5 +1,6 @@
 import { autoInvoice } from "./invoices.ts";
 import { autoParcelStatus, classifyCaseTopic, sortUnsortedCases } from "./automation.ts";
+import { autoCancelBeforeShipping, autoRefundUnderLimit } from "./auto-actions.ts";
 import { AiProviderError } from "../ai/index.ts";
 import { many } from "../storage/db.ts";
 import { reopenDueFollowUps } from "./cases.ts";
@@ -59,6 +60,9 @@ export async function runJob(ctx: AppContext, job: JobRow): Promise<void> {
       // Invoice requests and parcel questions: only when the workspace switched it on (no AI, fixed template).
       await autoInvoice(ctx, ws, p.conversationId!);
       await autoParcelStatus(ctx, ws, p.conversationId!);
+      // Acting automations (owner's switch, off by default): cancel before shipping, small Amazon refunds.
+      await autoCancelBeforeShipping(ctx, ws, p.conversationId!);
+      await autoRefundUnderLimit(ctx, ws, p.conversationId!);
       // Every open request gets its reply written ahead, so it is there when someone opens the case.
       await queuePreDrafts(ctx, { workspaceId: ws, conversationId: p.conversationId! });
       return;

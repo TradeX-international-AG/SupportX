@@ -10,7 +10,7 @@ import { many, one, withTx, type Queryable } from "../storage/db.ts";
 import { audit } from "./audit.ts";
 import { loadErpConnection, orderProviderFor } from "./connections.ts";
 import { requireRole, ServiceError, type Actor, type AppContext } from "./context.ts";
-import { trackParcels } from "./dhl-tracking.ts";
+import { trackParcels, tracksAllCarriers } from "./dhl-tracking.ts";
 import { autoInvoice, draftInvoiceReply, sendableInvoices } from "./invoices.ts";
 import { ALL_ORDERS, enrichConversation } from "./matching.ts";
 
@@ -287,11 +287,11 @@ export async function phoneOrderStatus(ctx: AppContext, ws: string, input: ToolI
   if ("answer" in verified) return verified.answer;
   const { order } = verified;
   const facts = buildOrderFacts(order).filter((f) => !f.id.startsWith("invoice."));
-  const tracking = await trackParcels(ctx, ws, parcelTargets(order, [])).catch(() => null);
+  const tracking = await trackParcels(ctx, ws, parcelTargets(order, [], [], { allCarriers: tracksAllCarriers(ctx) })).catch(() => null);
   const carrier = tracking ? carrierFacts(tracking.parcels.flatMap((p) => (p.result ? [{ target: p.target, result: p.result }] : []))) : [];
   return {
     ok: true,
-    say: `Bestellung ${verified.call.verified_order_number} ist bestätigt. Nenne nur, was in den Fakten steht. Eine ERP-Buchung ist kein Paketscan; „zugestellt“ nur, wenn DHL das meldet. Keine Liefertermine versprechen.`,
+    say: `Bestellung ${verified.call.verified_order_number} ist bestätigt. Nenne nur, was in den Fakten steht. Eine ERP-Buchung ist kein Paketscan; „zugestellt“ nur, wenn der Paketdienst das meldet. Keine Liefertermine versprechen.`,
     facts: [...facts.map((f) => f.text), ...carrier.map((f) => f.text)],
   };
 }

@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { after, afterEach, describe, it } from "node:test";
-import { caseCarrierFacts, checkDhlConnection, deleteDhlConnection, getDhlSettings, saveDhlConnection, trackCaseParcels } from "../../packages/services/dhl-tracking.ts";
+import { caseCarrierFacts, checkDhlConnection, checkTrack17, deleteDhlConnection, getDhlSettings, saveDhlConnection, trackCaseParcels } from "../../packages/services/dhl-tracking.ts";
 import { refreshOrderLink } from "../../packages/services/matching.ts";
 import type { ServiceError } from "../../packages/services/context.ts";
 import { many, one } from "../../packages/storage/db.ts";
 import { startFakeDhl, type FakeDhl } from "../../packages/testing/fake-dhl.ts";
+import { startFakeTrack17 } from "../../packages/testing/fake-track17.ts";
 import { caseByThread, closeDb, createHarness, loadDemoMails, seedWorkspace, syncAndDrain, type Harness, type SeededWorkspace } from "./harness.ts";
 
 // Synthetic key and parcel numbers in DHL formats.
@@ -152,12 +153,18 @@ describe("DHL-Sendungsstatus im Fall", () => {
     const { h, dhl, s, caseId } = await setup();
     const cfg = h.ctx.config as { DHL_API_KEY?: string };
     try {
-      assert.deepEqual(await getDhlSettings(h.ctx, s.owner), { configured: false, operatorKey: false });
+      assert.deepEqual(await getDhlSettings(h.ctx, s.owner), { configured: false, operatorKey: false, allCarriers: false });
       await code(saveDhlConnection(h.ctx, s.owner, { useOperatorKey: true, apiUrl: dhl.url }), "INVALID");
       cfg.DHL_API_KEY = KEY;
-      assert.deepEqual(await getDhlSettings(h.ctx, s.owner), { configured: false, operatorKey: true });
-      assert.equal((await trackCaseParcels(h.ctx, s.agent, caseId)).connected, false, "a person switches it on first");
-      assert.equal(dhl.requests.length, 0);
+      (h.ctx.config as { DHL_TRACKING_API_URL?: string }).DHL_TRACKING_API_URL = dhl.url;
+      assert.deepEqual(await getDhlSettings(h.ctx, s.owner), { configured: false, operatorKey: true, allCarriers: false });
+      // Nothing to switch on: the installation's key works right away, without a stored row.
+      const direct = await trackCaseParcels(h.ctx, s.agent, caseId);
+      assert.equal(direct.connected, true);
+      assert.equal(direct.parcels[0]!.result!.statusCode, "delivered");
+      assert.equal((await many(h.ctx.db, "SELECT 1 FROM dhl_tracking_connections")).length, 0);
+      assert.equal((await checkDhlConnection(h.ctx, s.owner)).ok, true, "the owner can test it without a row");
+      await h.ctx.db.query("DELETE FROM parcel_tracking");
       await code(saveDhlConnection(h.ctx, s.agent, { useOperatorKey: true, apiUrl: dhl.url }), "FORBIDDEN");
 
       // From an own key to the installation's: the own one is deleted.
@@ -171,9 +178,10 @@ describe("DHL-Sendungsstatus im Fall", () => {
       const r = await trackCaseParcels(h.ctx, s.agent, caseId);
       assert.equal(r.parcels[0]!.result!.statusCode, "delivered");
 
-      // Another workspace has to switch it on itself.
+      // Another workspace needs no setting either.
       const other = await seedWorkspace(h, "Anderer Händler");
       assert.equal((await getDhlSettings(h.ctx, other.owner)).configured, false);
+      assert.equal((await getDhlSettings(h.ctx, other.owner)).operatorKey, true);
 
       cfg.DHL_API_KEY = "WrongKey00000000000000000000000x";
       const refused = await checkDhlConnection(h.ctx, s.owner);
@@ -203,6 +211,85 @@ describe("DHL-Sendungsstatus im Fall", () => {
       assert.equal((await getDhlSettings(h.ctx, s.owner)).configured, false);
     } finally {
       cfg.DHL_API_KEY = undefined;
+      (h.ctx.config as { DHL_TRACKING_API_URL?: string }).DHL_TRACKING_API_URL = undefined;
+    }
+  });
+});
+
+describe("Sendungsverfolgung aller Paketdienste (17TRACK)", () => {
+  const T17 = "TestTrack17Key000000000000000001";
+  const DPD = "05212345678901";
+  const UPS = "1Z999AA10123456784";
+  it("asks DHL for DHL numbers and 17TRACK for the rest, with the installation's keys only", async () => {
+    const { h, dhl, s, caseId } = await setup();
+    const t17 = await startFakeTrack17({
+      apiKey: T17,
+      parcels: {
+        [DPD]: { carrierName: "DPD", status: "Delivered", subStatus: "Delivered_Other", description: "Zugestellt an Nachbar", time: "2026-10-17T10:15:00+02:00", city: "Köln" },
+        [UPS]: { carrierName: "UPS", status: "InTransit", subStatus: "InTransit_Departure", description: "Departed from facility", time: "2026-10-17T05:00:00+02:00" },
+      },
+    });
+    const cfg = h.ctx.config as { DHL_API_KEY?: string; DHL_TRACKING_API_URL?: string; TRACK17_API_KEY?: string; TRACK17_API_URL?: string };
+    try {
+      // A second delivery with a DPD parcel; the customer names a UPS number.
+      const sh = h.weclapp.data.shipment.find((x) => x.id === "sh-1")!;
+      sh.parcels = [...(sh.parcels as unknown as object[]), { id: "pc-3", trackingId: DPD, trackingUrl: "https://tracking.dpd.de/status/de_DE/parcel/" + DPD, shippingCarrierId: "carrier-dpd" }];
+      await refreshOrderLink(h.ctx, s.owner, caseId);
+      await h.ctx.db.query("UPDATE conversations SET order_references = order_references || $3::jsonb WHERE workspace_id = $1 AND id = $2", [s.workspaceId, caseId, JSON.stringify([{ kind: "tracking_number", value: UPS }])]);
+
+      // Without 17TRACK only the DHL numbers show up.
+      cfg.DHL_API_KEY = KEY;
+      cfg.DHL_TRACKING_API_URL = dhl.url;
+      assert.deepEqual((await trackCaseParcels(h.ctx, s.agent, caseId)).parcels.map((p) => p.target.trackingNumber), [P1, P2]);
+
+      cfg.TRACK17_API_KEY = T17;
+      cfg.TRACK17_API_URL = t17.url;
+      const settings = await getDhlSettings(h.ctx, s.viewer);
+      assert.equal(settings.allCarriers, true);
+      assert.ok(!JSON.stringify(settings).includes(T17), "the key is never shown");
+
+      const first = await trackCaseParcels(h.ctx, s.agent, caseId);
+      assert.deepEqual(first.parcels.map((p) => [p.target.trackingNumber, p.result?.carrier, p.result?.state]), [[P1, "dhl", "found"], [P2, "dhl", "found"], [DPD, "17track", "pending"], [UPS, "17track", "pending"]]);
+      assert.ok(!dhl.requests.some((r) => r.trackingNumber === DPD || r.trackingNumber === UPS), "other carriers' numbers never go to DHL");
+      assert.ok(t17.registered.has(DPD) && t17.registered.has(UPS));
+      assert.ok(t17.requests.every((r) => r.key === T17));
+
+      // Opening again right away asks nobody; after the pause 17TRACK has the data.
+      const calls = t17.requests.length;
+      await trackCaseParcels(h.ctx, s.agent, caseId);
+      assert.equal(t17.requests.length, calls);
+      const age = () => h.ctx.db.query("UPDATE parcel_tracking SET result = jsonb_set(result, '{fetchedAt}', to_jsonb('2026-01-01T00:00:00.000Z'::text)) WHERE carrier = '17track'");
+      await age();
+      // 17TRACK is still fetching from the carrier ("no tracking info yet"): still pending.
+      assert.equal((await trackCaseParcels(h.ctx, s.agent, caseId)).parcels[2]!.result!.state, "pending");
+      await age();
+      const second = await trackCaseParcels(h.ctx, s.agent, caseId);
+      const dpd = second.parcels.find((p) => p.target.trackingNumber === DPD)!.result!;
+      assert.equal(dpd.statusCode, "delivered");
+      assert.equal(dpd.carrierName, "DPD");
+      assert.equal(second.parcels.find((p) => p.target.trackingNumber === UPS)!.result!.statusCode, "transit");
+      assert.equal(t17.registered.size, 2, "registered once per number");
+
+      // Drafts may cite the DPD scan; the check works for the owner.
+      const facts = await caseCarrierFacts(h.ctx.db, s.workspaceId, caseId);
+      assert.ok(facts.some((f) => /laut DPD zugestellt/.test(f.text) && f.source === "DPD (über 17TRACK)"));
+      assert.equal((await checkTrack17(h.ctx, s.owner)).ok, true);
+      await code(checkTrack17(h.ctx, s.agent), "FORBIDDEN");
+
+      // A refused key keeps the last answers and names the operator.
+      cfg.TRACK17_API_KEY = "WrongTrack17Key00000000000000000";
+      await h.ctx.db.query("UPDATE parcel_tracking SET result = jsonb_set(result, '{fetchedAt}', to_jsonb('2026-01-01T00:00:00.000Z'::text)) WHERE carrier = '17track' AND tracking_number = $1", [UPS]);
+      const refused = await trackCaseParcels(h.ctx, s.agent, caseId);
+      const ups = refused.parcels.find((p) => p.target.trackingNumber === UPS)!.result!;
+      assert.equal(ups.statusCode, "transit");
+      assert.match(ups.error ?? "", /Betreiber fragen/);
+      assert.match((await checkTrack17(h.ctx, s.owner)).detail, /Betreiber fragen/);
+    } finally {
+      cfg.DHL_API_KEY = undefined;
+      cfg.DHL_TRACKING_API_URL = undefined;
+      cfg.TRACK17_API_KEY = undefined;
+      cfg.TRACK17_API_URL = undefined;
+      await t17.close();
     }
   });
 });

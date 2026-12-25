@@ -6,6 +6,7 @@ import { many, one, withTx } from "../storage/db.ts";
 import { audit } from "./audit.ts";
 import { requireRole, ServiceError, type Actor, type AppContext } from "./context.ts";
 import { approveByRule, generateDraft, queueReply, sendBlockers } from "./replies.ts";
+import { markAutoResolved } from "./auto-actions.ts";
 
 const UUID = /^[0-9a-f-]{36}$/i;
 
@@ -124,6 +125,7 @@ export async function autoParcelStatus(ctx: AppContext, workspaceId: string, con
   }
   const approvalId = await approveByRule(ctx, workspaceId, draftId, AUTO_RULE);
   await queueReply(ctx, { type: "worker", workspaceId }, approvalId);
+  await markAutoResolved(ctx, workspaceId, conversationId, "parcel_status");
   await note(null);
   return "sent";
 }

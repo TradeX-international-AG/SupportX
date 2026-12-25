@@ -1,5 +1,5 @@
 import { amazonMarketplace } from "../core/amazon-marketplaces.ts";
-import { AMAZON_ORDER_ID, checkRefund, formatCents, isAmazonRefundReason, refundableOf, refundBlocker, type AmazonOrderView, type RefundLine } from "../core/amazon-refund.ts";
+import { AMAZON_ORDER_ID, checkRefund, formatCents, isAmazonRefundReason, refundableOf, refundBlocker, type AmazonOrderView, type AmazonRefundReason, type RefundLine } from "../core/amazon-refund.ts";
 import { parseAmountInput } from "../core/refund-list.ts";
 import { AmazonRefundsClient } from "../connectors/amazon/refunds.ts";
 import { HttpError } from "../connectors/http.ts";
@@ -42,7 +42,8 @@ async function assertCase(q: Queryable, workspaceId: string, conversationId: str
 }
 
 function humanOnly(actor: Actor): asserts actor is Extract<Actor, { type: "user" }> {
-  if (actor.type !== "user") throw new ServiceError(403, "FORBIDDEN", "Eine Erstattung löst nur ein Mensch aus, nie eine Automatik.");
+  // The only automatic path is autoAmazonRefund, behind the owner's switch and limit.
+  if (actor.type !== "user") throw new ServiceError(403, "FORBIDDEN", "Eine Erstattung löst über diesen Weg nur ein Mensch aus.");
   requireRole(actor, ["owner", "agent"]);
 }
 
@@ -189,7 +190,48 @@ export async function issueAmazonRefund(ctx: AppContext, actor: Actor, conversat
 
   // Fresh from Amazon: the person's view may be old.
   const order = await readOrder(ctx, row, orderId);
+  return submitRefund(ctx, actor, conversationId, row, orderId, order, reason, requested, input.expectedTotalCents);
+}
 
+/** Most an automatic refund may be of one customer within this window before a person decides. */
+const AUTO_REFUND_REPEAT_DAYS = 90;
+
+/**
+ * The owner's automation "Erstattung unter Betragsgrenze" (services/auto-actions.ts):
+ * the whole order back at Amazon when what is left to refund is at most the limit.
+ * The same reservation, Amazon checks and one-open-refund rule as the click; refused
+ * (ServiceError, the caller hands the case to a person) when anything was refunded
+ * for the order before, the customer got an automatic refund recently, or the
+ * order is above the limit.
+ */
+export async function autoAmazonRefund(ctx: AppContext, workspaceId: string, conversationId: string, input: { orderId: string; limitCents: number; reason: AmazonRefundReason; customerAddress: string | null }): Promise<IssueRefundResult> {
+  const worker: Actor = { type: "worker", workspaceId };
+  await assertCase(ctx.db, workspaceId, conversationId);
+  const orderId = orderIdOf(input.orderId);
+  if (input.customerAddress) {
+    const recent = await one(
+      ctx.db,
+      `SELECT 1 FROM marketplace_refunds r JOIN conversations c ON c.workspace_id = r.workspace_id AND c.id = r.conversation_id
+        WHERE r.workspace_id = $1 AND r.automatic AND c.customer_address = $2 AND r.state IN ('pending','submitted','accepted','uncertain') AND r.created_at > $3`,
+      [workspaceId, input.customerAddress, new Date(ctx.now().getTime() - AUTO_REFUND_REPEAT_DAYS * 86_400_000)],
+    );
+    if (recent) throw new ServiceError(409, "REPEAT_CUSTOMER", `Dieser Kunde hat in den letzten ${AUTO_REFUND_REPEAT_DAYS} Tagen schon eine automatische Erstattung bekommen.`);
+  }
+  const { row, order } = await findOrderAccount(ctx, workspaceId, orderId, undefined);
+  const earlier = await earlierRefunds(ctx.db, workspaceId, orderId);
+  if (earlier.some((r) => COUNTING.includes(r.state))) throw new ServiceError(409, "EARLIER_REFUND", "Für diese Bestellung gab es schon eine Erstattung aus SupportX.");
+  const lines: RefundLine[] = order.items.map((i) => {
+    const left = refundableOf(i, []);
+    return { orderItemId: i.orderItemId, principalCents: left.principalCents, shippingCents: left.shippingCents };
+  });
+  const total = lines.reduce((sum, l) => sum + l.principalCents + l.shippingCents, 0);
+  if (total <= 0) throw new ServiceError(409, "NOTHING_TO_REFUND", "Bei dieser Bestellung ist nichts zu erstatten.");
+  if (total > input.limitCents) throw new ServiceError(409, "OVER_LIMIT", `Die Bestellung (${formatCents(total, order.currency)}) liegt über der Grenze von ${formatCents(input.limitCents, order.currency)}.`);
+  return submitRefund(ctx, worker, conversationId, row, orderId, order, input.reason, lines, total);
+}
+
+async function submitRefund(ctx: AppContext, actor: Actor, conversationId: string, row: AmazonConnectionRow, orderId: string, order: AmazonOrderView, reason: AmazonRefundReason, requested: RefundLine[], expectedTotalCents: number): Promise<IssueRefundResult> {
+  const requestedBy = actor.type === "user" ? actor.userId : null;
   const reserved = await withTx(ctx.db, async (tx) => {
     // A pending row older than 5 minutes means the process died mid-request: unclear, not retried.
     await tx.query(
@@ -204,15 +246,15 @@ export async function issueAmazonRefund(ctx: AppContext, actor: Actor, conversat
     if (open) throw new ServiceError(409, "IN_PROGRESS", "Für diese Bestellung läuft schon eine Erstattung. Bitte zuerst das Ergebnis bei Amazon abrufen.");
     const check = checkRefund(order, requested, counting(earlier));
     if (!check.ok) throw new ServiceError(400, "INVALID", check.error);
-    if (check.totalCents !== input.expectedTotalCents) throw new ServiceError(409, "TOTAL_CHANGED", `Der Betrag hat sich geändert (jetzt ${formatCents(check.totalCents, order.currency)}). Bitte neu prüfen und bestätigen.`);
+    if (check.totalCents !== expectedTotalCents) throw new ServiceError(409, "TOTAL_CHANGED", `Der Betrag hat sich geändert (jetzt ${formatCents(check.totalCents, order.currency)}). Bitte neu prüfen und bestätigen.`);
     const lines = check.lines.map((l) => {
       const item = order.items.find((i) => i.orderItemId === l.orderItemId);
       return { ...l, title: item?.title?.slice(0, 300), sku: item?.sku?.slice(0, 200) };
     });
     const res = await tx.query<{ id: string }>(
-      `INSERT INTO marketplace_refunds (workspace_id, conversation_id, connection_id, platform, marketplace_id, order_id, reason, currency, total_cents, lines, state, requested_by)
-       VALUES ($1, $2, $3, 'amazon', $4, $5, $6, $7, $8, $9, 'pending', $10) RETURNING id`,
-      [actor.workspaceId, conversationId, row.id, order.marketplaceId, orderId, reason, order.currency, check.totalCents, JSON.stringify(lines), actor.userId],
+      `INSERT INTO marketplace_refunds (workspace_id, conversation_id, connection_id, platform, marketplace_id, order_id, reason, currency, total_cents, lines, state, requested_by, automatic)
+       VALUES ($1, $2, $3, 'amazon', $4, $5, $6, $7, $8, $9, 'pending', $10, $11) RETURNING id`,
+      [actor.workspaceId, conversationId, row.id, order.marketplaceId, orderId, reason, order.currency, check.totalCents, JSON.stringify(lines), requestedBy, requestedBy === null],
     );
     return { id: res.rows[0]!.id, lines: check.lines, totalCents: check.totalCents };
   });
@@ -303,9 +345,9 @@ export async function listCaseMarketplaceRefunds(q: Queryable, workspaceId: stri
   return many(
     q,
     `SELECT r.id, r.platform, r.marketplace_id, r.order_id, r.reason, r.currency, r.total_cents, r.lines, r.state, r.feed_id, r.result_messages, r.error,
-            r.created_at, r.checked_at, r.finished_at, u.display_name AS requested_by,
+            r.created_at, r.checked_at, r.finished_at, coalesce(u.display_name, CASE WHEN r.automatic THEN 'Automatik' END) AS requested_by, r.automatic,
             coalesce(c.label, 'Konto ' || left(c.seller_id, 6) || '…' || right(c.seller_id, 4)) AS account_name
-       FROM marketplace_refunds r JOIN users u ON u.id = r.requested_by
+       FROM marketplace_refunds r LEFT JOIN users u ON u.id = r.requested_by
        LEFT JOIN amazon_listing_connections c ON c.workspace_id = r.workspace_id AND c.id = r.connection_id
       WHERE r.workspace_id = $1 AND r.conversation_id = $2 ORDER BY r.created_at`,
     [workspaceId, conversationId],

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { AmazonListingsCard } from "./AmazonListingsSettings.tsx";
 import { DhlTrackingCard } from "./DhlTracking.tsx";
+import { AutoActionCards } from "./AutoActions.tsx";
 import { DhlReturnsCard } from "./DhlReturns.tsx";
 import { GelSettingsCard, SendxSettingsCard } from "./SendxSettings.tsx";
 import { PhoneHotlineCard } from "./PhoneHotline.tsx";
@@ -300,6 +301,7 @@ export function Settings({ workspaceId, role }: { workspaceId: string; role: Rol
       <DocumentsCard base={base} owner={owner} />
       <AutoInvoiceCard value={data.workspace.auto_invoice ?? "off"} owner={owner} onChange={(autoInvoice) => void act(() => api("PUT", `${base}/settings`, { autoInvoice }), () => "Gespeichert.")} />
       <AutoParcelCard value={data.workspace.automations?.parcel_status?.mode ?? "off"} owner={owner} onChange={(mode) => void act(() => api("POST", `${base}/automations`, { topic: "parcel_status", mode }), () => "Gespeichert.")} />
+      <AutoActionCards automations={(data.workspace.automations ?? {}) as Record<string, never>} owner={owner} onSave={(body) => void act(() => api("POST", `${base}/action-automations`, body), () => "Gespeichert.")} />
 
       <DesignCard base={base} owner={owner} />
 

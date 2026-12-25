@@ -21,7 +21,8 @@ const FINAL = new Set(["CANCELLED", "CLOSED", "MANUALLY_CLOSED"]);
 type Canceller = Required<Pick<OrderProvider, "cancelOrderWithoutInvoice" | "cancelCheck">>;
 
 function humanOnly(actor: Actor): asserts actor is Extract<Actor, { type: "user" }> {
-  if (actor.type !== "user") throw new ServiceError(403, "FORBIDDEN", "Einen Auftrag storniert nur ein Mensch, nie eine Automatik.");
+  // The only automatic path is autoCancelCaseOrder, behind the owner's switch.
+  if (actor.type !== "user") throw new ServiceError(403, "FORBIDDEN", "Einen Auftrag storniert über diesen Weg nur ein Mensch.");
   requireRole(actor, ["owner", "agent"]);
 }
 
@@ -98,8 +99,27 @@ export async function cancelCaseOrder(ctx: AppContext, actor: Actor, conversatio
   const p = await provider(ctx, actor.workspaceId);
   const order = await freshCheck(ctx, actor.workspaceId, conversationId, p);
   if (order.orderId !== input.orderId) throw new ServiceError(409, "ORDER_CHANGED", "Dem Fall ist inzwischen ein anderer Auftrag zugeordnet. Bitte neu prüfen.");
+  return runCancel(ctx, actor, conversationId, p, order);
+}
+
+/**
+ * The owner's automation "Storno vor Versand" (services/auto-actions.ts): the same
+ * checks and the same reservation as the click, read fresh from weclapp, only
+ * without the dialog. Throws a ServiceError when the order cannot be cancelled; the
+ * caller hands the case to a person then.
+ */
+export async function autoCancelCaseOrder(ctx: AppContext, workspaceId: string, conversationId: string): Promise<CancelOrderResult> {
+  const worker: Actor = { type: "worker", workspaceId };
+  await assertCase(ctx.db, workspaceId, conversationId);
+  const p = await provider(ctx, workspaceId);
+  const order = await freshCheck(ctx, workspaceId, conversationId, p);
+  return runCancel(ctx, worker, conversationId, p, order);
+}
+
+async function runCancel(ctx: AppContext, actor: Actor, conversationId: string, p: OrderProvider & Canceller, order: OrderCancelCheck): Promise<CancelOrderResult> {
   const blocked = cancelBlocker(order);
   if (blocked) throw new ServiceError(409, "NOT_CANCELLABLE", blocked);
+  const requestedBy = actor.type === "user" ? actor.userId : null;
 
   const id = await withTx(ctx.db, async (tx) => {
     await tx.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`cancel:${actor.workspaceId}:${order.orderId}`]);
@@ -112,8 +132,8 @@ export async function cancelCaseOrder(ctx: AppContext, actor: Actor, conversatio
     if (open?.state === "pending") throw new ServiceError(409, "IN_PROGRESS", "Dieser Auftrag wird gerade schon storniert.");
     if (open) throw new ServiceError(409, "ALREADY_CANCELLED", "Dieser Auftrag wurde aus SupportX schon storniert.");
     const res = await tx.query<{ id: string }>(
-      `INSERT INTO erp_order_cancellations (workspace_id, conversation_id, order_id, order_number, state, requested_by) VALUES ($1, $2, $3, $4, 'pending', $5) RETURNING id`,
-      [actor.workspaceId, conversationId, order.orderId, order.orderNumber ?? null, actor.userId],
+      `INSERT INTO erp_order_cancellations (workspace_id, conversation_id, order_id, order_number, state, requested_by, automatic) VALUES ($1, $2, $3, $4, 'pending', $5, $6) RETURNING id`,
+      [actor.workspaceId, conversationId, order.orderId, order.orderNumber ?? null, requestedBy, requestedBy === null],
     );
     return res.rows[0]!.id;
   });
@@ -134,7 +154,7 @@ export async function cancelCaseOrder(ctx: AppContext, actor: Actor, conversatio
   return result;
 }
 
-async function finish(ctx: AppContext, actor: Extract<Actor, { type: "user" }>, conversationId: string, r: CancelOrderResult): Promise<void> {
+async function finish(ctx: AppContext, actor: Actor, conversationId: string, r: CancelOrderResult): Promise<void> {
   await withTx(ctx.db, async (tx) => {
     await tx.query(
       "UPDATE erp_order_cancellations SET state = $3, order_status = $4, shipments = $5, error = $6, finished_at = now() WHERE workspace_id = $1 AND id = $2",
@@ -142,11 +162,11 @@ async function finish(ctx: AppContext, actor: Extract<Actor, { type: "user" }>, 
     );
     if (r.state === "cancelled" || r.state === "needs_review") {
       // On the refund list: the money goes back through the marketplace; ticking "done" stays with the person.
-      const note = `${r.orderNumber ? `Auftrag ${r.orderNumber}` : "Auftrag"} in weclapp storniert (keine Rechnung)`;
+      const note = `${r.orderNumber ? `Auftrag ${r.orderNumber}` : "Auftrag"} in weclapp storniert (keine Rechnung)${actor.type === "user" ? "" : ", automatisch"}`;
       await tx.query(
         `INSERT INTO refund_entries (workspace_id, conversation_id, added_manually, note, created_by) VALUES ($1, $2, true, $3, $4)
          ON CONFLICT (workspace_id, conversation_id) DO UPDATE SET note = CASE WHEN coalesce(refund_entries.note, '') = '' THEN EXCLUDED.note ELSE refund_entries.note END, removed_at = NULL, updated_at = now()`,
-        [actor.workspaceId, conversationId, note, actor.userId],
+        [actor.workspaceId, conversationId, note, actor.type === "user" ? actor.userId : null],
       );
     }
     await audit(tx, actor, `erp.order_cancel_${r.state}`, "conversation", conversationId, { cancelRequestId: r.id, orderNumber: r.orderNumber, orderStatus: r.orderStatus });
@@ -169,8 +189,8 @@ export async function settleUncertainOrderCancel(ctx: AppContext, actor: Actor, 
 export async function listCaseOrderCancels(q: Queryable, ws: string, conversationId: string) {
   return many(
     q,
-    `SELECT c.id, c.order_id, c.order_number, c.state, c.order_status, c.shipments, c.error, c.created_at, u.display_name AS requested_by
-       FROM erp_order_cancellations c JOIN users u ON u.id = c.requested_by WHERE c.workspace_id = $1 AND c.conversation_id = $2 ORDER BY c.created_at`,
+    `SELECT c.id, c.order_id, c.order_number, c.state, c.order_status, c.shipments, c.error, c.created_at, coalesce(u.display_name, CASE WHEN c.automatic THEN 'Automatik' END) AS requested_by, c.automatic
+       FROM erp_order_cancellations c LEFT JOIN users u ON u.id = c.requested_by WHERE c.workspace_id = $1 AND c.conversation_id = $2 ORDER BY c.created_at`,
     [ws, conversationId],
   );
 }

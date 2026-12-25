@@ -5,6 +5,7 @@ import { checkDraft, type DraftIssue } from "../core/draft-check.ts";
 import { buildOrderFacts } from "../core/facts.ts";
 import { createHash } from "node:crypto";
 import { one, withTx, type Tx } from "../storage/db.ts";
+import { markAutoResolved } from "./auto-actions.ts";
 import { audit } from "./audit.ts";
 import { loadErpConnection, orderProviderFor, type ChannelKind } from "./connections.ts";
 import { requireRole, ServiceError, type Actor, type AppContext } from "./context.ts";
@@ -283,6 +284,7 @@ export async function autoInvoice(ctx: AppContext, workspaceId: string, conversa
   }
   const approvalId = await approveByRule(ctx, workspaceId, result.draftId, AUTO_RULE);
   await queueReply(ctx, worker, approvalId);
+  await markAutoResolved(ctx, workspaceId, conversationId, "invoice");
   await ctx.db.query("UPDATE conversations SET last_error = NULL WHERE workspace_id = $1 AND id = $2", [workspaceId, conversationId]);
   return "sent";
 }

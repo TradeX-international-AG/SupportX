@@ -56,7 +56,7 @@ export function DhlReturnsCard({ base, owner }: { base: string; owner: boolean }
         <>
           <div className="facts">
             <div className="kv"><span>Geschäftskundenportal</span><span>Benutzer und Passwort gespeichert (verdeckt)</span></div>
-            <div className="kv"><span>API-Key</span><span>{data.useOperatorKey ? "Zugang dieser Installation" : data.useTrackingKey ? "wie beim DHL-Sendungsstatus" : "eigener Key gespeichert (verdeckt)"}</span></div>
+            <div className="kv"><span>API-Key</span><span>{data.useOperatorKey ? "Zugang dieser Installation" : data.useTrackingKey ? "wie bei der Sendungsverfolgung" : "eigener Key gespeichert (verdeckt)"}</span></div>
             <div className="kv"><span>Retouren aus</span><span>{data.countries.join(", ")}</span></div>
             {data.sandbox && <div className="kv"><span>System</span><span>DHL-Testsystem (Sandbox): Labels sind nicht echt</span></div>}
             {data.lastCheckedAt && <div className="kv"><span>Geprüft</span><span>{fmtDate(data.lastCheckedAt)}</span></div>}
@@ -83,7 +83,7 @@ export function DhlReturnsCard({ base, owner }: { base: string; owner: boolean }
             <input type="password" value={form.password} onChange={set("password")} autoComplete="new-password" required={!data.configured} placeholder={keep} />
           </label>
           {data.operatorKey && <label className="row"><input type="checkbox" checked={form.useOperatorKey} onChange={set("useOperatorKey")} /> DHL-Schlüssel dieser Installation nutzen (kein eigener API-Key nötig)</label>}
-          {!form.useOperatorKey && <label className="row"><input type="checkbox" checked={form.useTrackingKey} onChange={set("useTrackingKey")} disabled={!data.trackingKey} /> API-Key vom DHL-Sendungsstatus nehmen (die App im DHL-Entwicklerportal braucht dann auch „Parcel DE Returns“)</label>}
+          {!form.useOperatorKey && <label className="row"><input type="checkbox" checked={form.useTrackingKey} onChange={set("useTrackingKey")} disabled={!data.trackingKey} /> API-Key der Sendungsverfolgung nehmen (die App im DHL-Entwicklerportal braucht dann auch „Parcel DE Returns“)</label>}
           {!form.useOperatorKey && !form.useTrackingKey && (
             <label>API-Key (DHL-Entwicklerportal → Apps → App mit „Parcel DE Returns“)
               <input type="password" value={form.apiKey} onChange={set("apiKey")} autoComplete="off" spellCheck={false} required={!hasOwnKey} placeholder={hasOwnKey ? keep : "API-Key, nicht das API-Secret"} />

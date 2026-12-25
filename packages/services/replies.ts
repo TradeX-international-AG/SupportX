@@ -207,7 +207,8 @@ export async function generateDraft(ctx: AppContext, workspaceId: string, conver
       ],
     );
     await attachToNewDraft(tx, workspaceId, conversationId, draft!.id, { previous: previousFiles });
-    await tx.query("UPDATE conversations SET last_error = $3 WHERE workspace_id = $1 AND id = $2", [workspaceId, conversationId, providerNote]);
+    // A proposal written on arrival keeps a note an automation just left (e.g. why it did not cancel); a requested draft replaces it.
+    await tx.query("UPDATE conversations SET last_error = CASE WHEN $3::text IS NULL AND $4 THEN last_error ELSE $3 END WHERE workspace_id = $1 AND id = $2", [workspaceId, conversationId, providerNote, opts.auto === true]);
     // An AI draft refines the topic sorted on arrival; a person's choice stays.
     if (generatedBy !== "rules") await tx.query("UPDATE conversations SET topic = $3, topic_source = 'ai' WHERE workspace_id = $1 AND id = $2 AND topic_source IS DISTINCT FROM 'person'", [workspaceId, conversationId, proposal.intent]);
     await audit(tx, { type: "system", workspaceId }, "draft.generated", "draft", draft!.id, { provider: generatedBy, model, intent: proposal.intent, blocking: hasBlockingIssue(issues), auto: opts.auto === true, examples: examples.length });
@@ -391,10 +392,25 @@ export function refundReplyText(lang: string, orderNumber: string | null, signat
 }
 
 /**
- * "Bestellung erstatten" was clicked: the reply tells the customer that the refund
- * is made right away. Fixed template, no AI cost; sent only on a click on "Senden".
+ * Fixed text after the order was cancelled in the ERP (the cancellation itself is
+ * confirmed by weclapp's answer). Money is mentioned only as what happens, never as done.
  */
-export async function refundReplyDraft(ctx: AppContext, actor: Actor, conversationId: string): Promise<{ draftId: string }> {
+export function cancelReplyText(lang: string, orderNumber: string | null, signature: string): string {
+  const en = lang.toLowerCase().startsWith("en");
+  const order = orderNumber ? (en ? `your order ${orderNumber}` : `Ihre Bestellung ${orderNumber}`) : en ? "your order" : "Ihre Bestellung";
+  const middle = en
+    ? ["Thank you for your message.", `As requested, we have cancelled ${order}; it will not be shipped. If you have already paid, the amount will be refunded through the payment method of your order.`]
+    : ["vielen Dank für Ihre Nachricht.", `Wie gewünscht haben wir ${order} storniert; sie wird nicht versendet. Falls Sie schon bezahlt haben, erhalten Sie den Betrag über die Zahlungsart Ihrer Bestellung zurück.`];
+  return [en ? "Hello," : "Guten Tag,", "", ...middle, "", signature].join("\n");
+}
+
+/**
+ * "Bestellung erstatten" was clicked: the reply tells the customer that the refund
+ * is made right away. Fixed template, no AI cost; sent only on a click on "Senden"
+ * (or by the owner's automation, services/auto-actions.ts). kind "cancel": the
+ * order was cancelled before shipping.
+ */
+export async function refundReplyDraft(ctx: AppContext, actor: Actor, conversationId: string, kind: "refund" | "cancel" = "refund"): Promise<{ draftId: string }> {
   requireRole(actor, ["owner", "agent"]);
   const conv = await loadConversation(ctx.db, actor.workspaceId, conversationId);
   if (!conv.latest_inbound_message_id) throw new ServiceError(409, "NO_MESSAGE", "In diesem Fall gibt es keine Kundennachricht zum Beantworten.");
@@ -402,7 +418,7 @@ export async function refundReplyDraft(ctx: AppContext, actor: Actor, conversati
   const { linkId, order } = await currentOrder(ctx.db, actor.workspaceId, conversationId);
   const facts = [...(order ? buildOrderFacts(order) : []), ...(await caseCarrierFacts(ctx.db, actor.workspaceId, conversationId))];
   const orderNumber = order ? (order.orderNumberAtCustomer ?? order.orderNumber ?? null) : null;
-  const body = refundReplyText(ws.default_language, orderNumber, ws.reply_signature);
+  const body = (kind === "cancel" ? cancelReplyText : refundReplyText)(ws.default_language, orderNumber, ws.reply_signature);
   const citedFactIds = order && facts.some((f) => f.id === "order") ? ["order"] : [];
   const issues = checkDraft({ text: body, citedFactIds, facts, order, orderStatus: orderStatusForAi(conv.order_match_status), allowedLinkPrefixes: ws.allowed_link_prefixes, sourcePlatform: conv.source_platform });
   const latest = await one<{ body_text: string }>(ctx.db, "SELECT body_text FROM messages WHERE workspace_id = $1 AND id = $2", [actor.workspaceId, conv.latest_inbound_message_id]);
@@ -417,12 +433,13 @@ export async function refundReplyDraft(ctx: AppContext, actor: Actor, conversati
       tx,
       `INSERT INTO drafts (workspace_id, conversation_id, based_on_conversation_version, inbound_message_id, order_link_id, intent, summary, body,
          cited_fact_ids, facts, missing_information, suggested_actions, risks, issues, generated_by, ai_model, prompt_version, decision)
-       VALUES ($1,$2,$3,$4,$5,$11,'Erstattung angekündigt („Bestellung erstatten“).',$6,$7,$8,'[]','["none"]',$9,$10,'rules',NULL,'refund-v1','refund') RETURNING id`,
+       VALUES ($1,$2,$3,$4,$5,$11,$12,$6,$7,$8,'[]','["none"]',$9,$10,'rules',NULL,$13,$14) RETURNING id`,
       [actor.workspaceId, conversationId, locked.version, locked.latest_inbound_message_id, linkId, body, citedFactIds,
-        JSON.stringify(facts), risks, JSON.stringify(issues), earlier?.intent ?? "other"],
+        JSON.stringify(facts), risks, JSON.stringify(issues), earlier?.intent ?? "other",
+        kind === "cancel" ? "Storno bestätigt (Auftrag in weclapp storniert)." : "Erstattung angekündigt („Bestellung erstatten“).", kind === "cancel" ? "cancel-v1" : "refund-v1", kind],
     );
     await attachToNewDraft(tx, actor.workspaceId, conversationId, row!.id, { previous: previousFiles });
-    await audit(tx, actor, "draft.refund", "draft", row!.id, {});
+    await audit(tx, actor, `draft.${kind}`, "draft", row!.id, {});
     return row!.id;
   });
   return { draftId };
@@ -522,6 +539,8 @@ async function approveInTx(ctx: AppContext, tx: Tx, actor: Extract<Actor, { type
     [actor.workspaceId, conv.id, draftId, draft.version, conv.version, sha256(draft.body), actor.userId, ctx.config.APPROVAL_TTL_MIN],
   );
   await audit(tx, actor, "draft.approved", "draft", draftId, { approvalId: approval!.id, draftVersion: draft.version, conversationVersion: conv.version });
+  // A person answers the case: it no longer counts as solved by an automation.
+  await tx.query("UPDATE conversations SET auto_resolved_at = NULL, auto_resolved_by = NULL WHERE workspace_id = $1 AND id = $2 AND auto_resolved_at IS NOT NULL", [actor.workspaceId, conv.id]);
   return approval!.id;
 }
 
@@ -530,13 +549,15 @@ async function approveInTx(ctx: AppContext, tx: Tx, actor: Extract<Actor, { type
  * senden"), instead of a person. Same binding as a human approval; only for drafts
  * without any warning. The send itself still passes every send blocker.
  */
-export async function approveByRule(ctx: AppContext, workspaceId: string, draftId: string, rule: string): Promise<string> {
+export async function approveByRule(ctx: AppContext, workspaceId: string, draftId: string, rule: string, opts: { backedWarnings?: ReadonlyArray<DraftIssue["code"]> } = {}): Promise<string> {
   return withTx(ctx.db, async (tx) => {
     const draft = await loadDraft(tx, workspaceId, draftId, true);
     const conv = await loadConversation(tx, workspaceId, draft.conversation_id, true);
     if (!["proposed", "edited"].includes(draft.status)) throw new ServiceError(409, "DRAFT_CLOSED", "Dieser Entwurf ist nicht mehr aktuell.");
     if (draft.inbound_message_id !== conv.latest_inbound_message_id) throw new ServiceError(409, "STALE_DRAFT", "Es ist eine neuere Kundennachricht eingegangen.");
-    if (draft.issues.length > 0) throw new ServiceError(422, "NEEDS_PERSON", "Der Entwurf hat Hinweise und muss von einem Menschen gesendet werden.");
+    // backedWarnings: hints the rule itself proves wrong (e.g. "storniert" right after weclapp confirmed the cancellation).
+    const open = draft.issues.filter((i) => !(i.severity === "warn" && opts.backedWarnings?.includes(i.code)));
+    if (open.length > 0) throw new ServiceError(422, "NEEDS_PERSON", "Der Entwurf hat Hinweise und muss von einem Menschen gesendet werden.");
     const approval = await one<{ id: string }>(
       tx,
       `INSERT INTO approvals (workspace_id, conversation_id, draft_id, draft_version, conversation_version, body_sha256, approved_by, auto_rule, expires_at)

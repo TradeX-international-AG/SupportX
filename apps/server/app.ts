@@ -12,6 +12,7 @@ import { actorFor, changePassword, login, logout, userForSession, workspacesFor 
 import { deleteSnippet, listSnippets, saveSnippet } from "../../packages/services/snippets.ts";
 import { addTeamMember, listTeam, removeTeamMember, setTeamPassword, setTeamRole } from "../../packages/services/team.ts";
 import { setAutomation, setCaseTopic } from "../../packages/services/automation.ts";
+import { setActionAutomation } from "../../packages/services/auto-actions.ts";
 import { forgetReplyExamples } from "../../packages/services/learning.ts";
 import { digestAndCloseTab, listTabDigests } from "../../packages/services/digests.ts";
 import { addNote, assign, closeAllInTab, caseCounts, checkWorkspaceAiKey, deleteCategoryRule, setCategoryRuleCategory, exportCasesCsv, getCase, getSettings, leavePresence, listCases, setCaseCategory, previewSubjectPattern, touchPresence, setOutcome, setStatus, setSetupConfirmation, setWorkspaceAiKey, updateWorkspaceSettings, type CaseFilter } from "../../packages/services/cases.ts";
@@ -49,7 +50,7 @@ import { attachCaseInvoices, draftInvoiceReply, fetchCaseInvoices } from "../../
 import { deleteLogo, getLogo, logoVersion, previewDesign, resetDesign, saveDesign, saveLogo, workspaceTheme } from "../../packages/services/design.ts";
 import { writeDesignMd, type WorkspaceTheme } from "../../packages/core/design-md.ts";
 import { caseMarketplaceOrderInfo, checkOttoConnection, deleteOttoConnection, getOttoSettings, lookupCaseMarketplaceOrder, saveOttoConnection } from "../../packages/services/marketplace-orders.ts";
-import { checkDhlConnection, deleteDhlConnection, getDhlSettings, saveDhlConnection, trackCaseParcels } from "../../packages/services/dhl-tracking.ts";
+import { checkDhlConnection, checkTrack17, deleteDhlConnection, getDhlSettings, saveDhlConnection, trackCaseParcels } from "../../packages/services/dhl-tracking.ts";
 import {
   checkSendx, createSendxLabel, findSendxOrder, getSendxSettings, previewSendxMail, reconcileSendxMail, reconcileSendxShipment, removeSendxResendKey,
   saveSendxSettings, sendSendxMail, sendxLabelPdf, sendxOverview, saveSendxGel, removeSendxGel, checkSendxGel,
@@ -284,6 +285,11 @@ export async function buildServer(ctx: AppContext, opts: { logger?: boolean; eba
   });
   app.post("/api/w/:ws/cases/:id/topic", async (req) => {
     await setCaseTopic(ctx, await actor(req), (req.params as { id: string }).id, parse(z.object({ topic: z.string().max(40).nullable() }), req.body).topic);
+    return { ok: true };
+  });
+  app.post("/api/w/:ws/action-automations", async (req) => {
+    const body = parse(z.object({ automation: z.string().max(40), mode: z.string().max(10), limitEuros: z.union([z.string().max(12), z.number()]).optional(), topics: z.array(z.string().max(40)).max(5).optional() }), req.body);
+    await setActionAutomation(ctx, await actor(req), body);
     return { ok: true };
   });
   app.post("/api/w/:ws/automations", async (req) => {
@@ -661,6 +667,7 @@ export async function buildServer(ctx: AppContext, opts: { logger?: boolean; eba
     return { ok: true };
   });
   app.post("/api/w/:ws/dhl-tracking/check", async (req) => checkDhlConnection(ctx, await actor(req)));
+  app.post("/api/w/:ws/tracking-other/check", async (req) => checkTrack17(ctx, await actor(req)));
   // DHL return labels (owner). User, password, key and receiver IDs are never returned.
   app.get("/api/w/:ws/dhl-returns", async (req) => getDhlReturnSettings(ctx, await actor(req)));
   app.put("/api/w/:ws/dhl-returns", async (req) => {

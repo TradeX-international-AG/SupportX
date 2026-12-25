@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { carrierChip, carrierFacts, hasCarrierDelivered, isDhlCandidate, needsFetch, parcelTargets, type CarrierTrackingResult } from "../../packages/core/carrier-tracking.ts";
+import { carrierChip, carrierFacts, carrierLabel, hasCarrierDelivered, isDhlCandidate, isTrackingCandidate, needsFetch, parcelTargets, type CarrierTrackingResult } from "../../packages/core/carrier-tracking.ts";
+import { mapTrack17Entry, mapTrack17Status, Track17Client } from "../../packages/connectors/track17/tracking.ts";
 import { checkDraft } from "../../packages/core/draft-check.ts";
 import { DhlTrackingClient, mapDhlResponse } from "../../packages/connectors/dhl/tracking.ts";
 
@@ -110,7 +111,7 @@ describe("DhlTrackingClient", () => {
 
 describe("carrier facts and the draft check", () => {
   const delivered: CarrierTrackingResult = mapDhlResponse(PAKET20, body, "2026-11-14T12:00:00.000Z");
-  const target = { trackingNumber: PAKET20, origin: "shipment" as const, label: "Lieferung LS-1" };
+  const target = { trackingNumber: PAKET20, origin: "shipment" as const, label: "Lieferung LS-1", dhl: true };
   it("turns only real DHL answers into facts", () => {
     const facts = carrierFacts([{ target, result: delivered }, { target: { ...target, trackingNumber: PAKET12 }, result: { carrier: "dhl", trackingNumber: PAKET12, state: "not_found", events: [], fetchedAt: "x" } }]);
     assert.equal(facts.length, 1);
@@ -124,5 +125,79 @@ describe("carrier facts and the draft check", () => {
     const base = { text: "Guten Tag, Ihr Paket wurde am 12.11. zugestellt.", citedFactIds: [], order, orderStatus: "unique" as const, allowedLinkPrefixes: [] };
     assert.ok(checkDraft({ ...base, facts: [] }).some((i) => i.code === "DELIVERY_CLAIM_UNSUPPORTED"));
     assert.ok(!checkDraft({ ...base, facts: carrierFacts([{ target, result: delivered }]) }).some((i) => i.code === "DELIVERY_CLAIM_UNSUPPORTED"));
+  });
+});
+
+describe("17TRACK (other parcel services)", () => {
+  const entry = {
+    number: "05212345678901",
+    track_info: {
+      latest_status: { status: "Delivered", sub_status: "Delivered_Other" },
+      latest_event: { time_iso: "2026-11-20T10:15:00+01:00", description: "Zugestellt an Nachbar", location: "Köln", address: { city: "Köln", country: "DE" } },
+      time_metrics: { estimated_delivery_date: { from: null, to: null } },
+      tracking: { providers: [{ provider: { key: 100007, name: "DPD" }, events: [{ time_iso: "2026-11-20T10:15:00+01:00", description: "Zugestellt", sub_status: "Delivered_Other", address: { city: "Köln", country: "DE" } }, { time_iso: "2026-11-19T07:00:00+01:00", description: "Im Depot", sub_status: "InTransit_Arrival" }] }] },
+    },
+  };
+  it("maps statuses onto DHL's codes, returns included", () => {
+    assert.deepEqual(mapTrack17Status("InfoReceived"), { statusCode: "pre-transit" });
+    assert.deepEqual(mapTrack17Status("OutForDelivery"), { statusCode: "transit" });
+    assert.deepEqual(mapTrack17Status("AvailableForPickup"), { statusCode: "transit" });
+    assert.deepEqual(mapTrack17Status("DeliveryFailure"), { statusCode: "failure" });
+    assert.deepEqual(mapTrack17Status("Exception", "Exception_Returning"), { statusCode: "transit", returnFlag: true });
+    assert.deepEqual(mapTrack17Status("Exception", "Exception_Returned"), { statusCode: "delivered", returnFlag: true });
+    assert.deepEqual(mapTrack17Status("Expired"), { statusCode: "unknown" });
+  });
+  it("reads an accepted entry and cites the parcel service by name", () => {
+    const r = mapTrack17Entry("05212345678901", entry, "2026-11-20T12:00:00.000Z");
+    assert.equal(r.carrier, "17track");
+    assert.equal(r.carrierName, "DPD");
+    assert.equal(r.statusCode, "delivered");
+    assert.equal(r.deliveredAt, "2026-11-20T10:15:00+01:00");
+    assert.equal(r.location, "Köln, DE");
+    assert.equal(r.events.length, 2);
+    assert.equal(r.events[1]!.statusCode, "transit");
+    assert.equal(carrierLabel(r), "DPD");
+    const facts = carrierFacts([{ target: { trackingNumber: r.trackingNumber, origin: "shipment", label: "Lieferung LS-2", dhl: false }, result: r }]);
+    assert.equal(facts[0]!.id, "carrier.1.delivered");
+    assert.equal(facts[0]!.source, "DPD (über 17TRACK)");
+    assert.match(facts[0]!.text, /laut DPD zugestellt \(Stand 20\.11\.2026\)/);
+    assert.equal(mapTrack17Entry("X", { track_info: { latest_status: { status: "NotFound" } } }, "t").state, "not_found");
+  });
+  it("only asks again for a number 17TRACK is still fetching after the click pause", () => {
+    const now = new Date("2026-11-20T12:00:00Z");
+    assert.equal(needsFetch({ state: "pending", fetchedAt: "2026-11-20T11:58:00Z" }, now, false), false);
+    assert.equal(needsFetch({ state: "pending", fetchedAt: "2026-11-20T11:50:00Z" }, now, false), true);
+    assert.equal(carrierChip({ carrier: "17track", trackingNumber: "x", state: "pending", events: [], fetchedAt: "t" }).label, "wird beim Paketdienst abgefragt");
+  });
+  it("lists numbers of other parcel services only when 17TRACK is there", () => {
+    const order = { shipments: [{ shipmentNumber: "LS-9", parcels: [{ trackingId: "1Z999AA10123456784", trackingUrl: "https://www.ups.com/track?tracknum=1Z999AA10123456784" }, { trackingId: PAKET20 }] }] };
+    assert.deepEqual(parcelTargets(order, []).map((t) => t.trackingNumber), [PAKET20]);
+    const all = parcelTargets(order, ["H1234567890123"], [], { allCarriers: true });
+    assert.deepEqual(all.map((t) => [t.trackingNumber, t.dhl]), [["1Z999AA10123456784", false], [PAKET20, true], ["H1234567890123", false]]);
+    assert.equal(isTrackingCandidate("ABCDEFGHIJ"), false, "a number has digits");
+  });
+  it("registers an unknown number once and then waits for 17TRACK", async () => {
+    const calls: string[] = [];
+    const answers: unknown[] = [
+      { code: 0, data: { accepted: [], rejected: [{ number: "05212345678901", error: { code: -18019902, message: "not registered" } }] } },
+      { code: 0, data: { accepted: [{ number: "05212345678901", carrier: 100007 }], rejected: [] } },
+    ];
+    const fetchImpl = (async (url: string | URL, init: RequestInit) => {
+      calls.push(`${String(url)} ${(init.headers as Record<string, string>)["17token"]} ${init.body}`);
+      return new Response(JSON.stringify(answers.shift()), { status: 200, headers: { "content-type": "application/json" } });
+    }) as unknown as typeof fetch;
+    const client = new Track17Client({ apiKey: "t".repeat(32), allowTestEndpoints: false, fetchImpl });
+    const r = await client.track("05212345678901", { postalCode: "50 667" });
+    assert.equal(r.state, "pending");
+    assert.match(calls[0]!, /^https:\/\/api\.17track\.net\/track\/v2\.4\/gettrackinfo t{32} \[\{"number":"05212345678901"\}\]$/);
+    assert.match(calls[1]!, /\/track\/v2\.4\/register t{32} \[\{"number":"05212345678901","destination_postal_code":"50667"\}\]$/);
+    assert.throws(() => new Track17Client({ apiKey: "t".repeat(32), apiUrl: "https://evil.example/track", allowTestEndpoints: false }), /Nicht erlaubter Endpunkt/);
+  });
+  it("reports a refused key without leaking it", async () => {
+    const fetchImpl = (async () => new Response(JSON.stringify({ code: -18010002, data: { errors: [{ code: -18010002, message: "Invalid security key." }] } }), { status: 200 })) as unknown as typeof fetch;
+    const r = await new Track17Client({ apiKey: "s".repeat(32), allowTestEndpoints: false, fetchImpl }).checkAccess();
+    assert.equal(r.ok, false);
+    assert.match(r.detail, /lehnt den Zugang ab/);
+    assert.ok(!r.detail.includes("sss"));
   });
 });
