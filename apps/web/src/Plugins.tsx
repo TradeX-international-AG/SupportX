@@ -270,6 +270,7 @@ function ImapMailboxes({ base }: { base: string }) {
 interface ChatSettings {
   enabled: boolean; configured: boolean; key: string | null; snippet: string | null; title: string; greeting: string; allowedOrigins: string[];
   connectionId: string | null; repliesOn: boolean; paused: boolean; chatsLast7Days: number;
+  mailNotices: boolean; noticeMailbox: { name: string; blockers: string[] } | null; mailNoticesLast7Days: number; mailNoticesNotSentLast7Days: number;
 }
 
 function LiveChatSettings({ base }: { base: string }) {
@@ -317,6 +318,12 @@ function LiveChatSettings({ base }: { base: string }) {
             <button className="ghost small" onClick={() => { if (window.confirm("Neuen Schlüssel erzeugen? Die bisherige Zeile im Shop funktioniert dann sofort nicht mehr, offene Chats enden.")) void run(() => api("POST", `${base}/live-chat/key`), "Neuer Schlüssel. Bitte die neue Zeile im Shop einsetzen."); }}>Neuen Schlüssel erzeugen</button>
             {data.connectionId && <button className="ghost small" onClick={() => void run(() => api("POST", `${base}/connections/${data.connectionId}/paused`, { paused: !data.paused }), data.paused ? "Chat wieder an." : "Chat pausiert. Das Fenster erscheint nicht mehr im Shop.")}>{data.paused ? "Fortsetzen" : "Pausieren"}</button>}
           </div>
+          <label className="row small"><input type="checkbox" checked={data.mailNotices} onChange={(e) => void run(() => api("PUT", `${base}/live-chat`, { mailNotices: e.target.checked }), e.target.checked ? "Antworten gehen auch per Mail raus, wenn der Besucher nicht mehr im Chat ist." : "Keine Antworten per Mail mehr.")} /> Antwort auch per Mail, wenn der Besucher das Fenster geschlossen hat</label>
+          {data.mailNotices && (data.noticeMailbox
+            ? data.noticeMailbox.blockers.length === 0
+              ? <span className="small muted">Die Mail geht über das Postfach „{data.noticeMailbox.name}“, etwa 2 Minuten nach der Antwort, wenn der Besucher sie im Fenster nicht gelesen hat und eine E-Mail angegeben hat. Per Mail in den letzten 7 Tagen: {data.mailNoticesLast7Days}{data.mailNoticesNotSentLast7Days ? `, nicht verschickt: ${data.mailNoticesNotSentLast7Days}` : ""}.</span>
+              : <span className="small error">Mails gehen noch nicht raus: {data.noticeMailbox.blockers.join(" ")} Das Fenster fragt bis dahin nicht nach einer E-Mail für die Antwort.</span>
+            : <span className="small error">Kein Postfach verbunden: Antworten per Mail gehen erst, wenn unter „Anbindungen“ ein Postfach verbunden ist und senden darf.</span>)}
           <span className="small">Antworten im Fenster: {data.repliesOn ? <span className="pill ok">frei</span> : <span className="pill muted">noch gesperrt, nur Entwürfe</span>} · Chats in den letzten 7 Tagen: {data.chatsLast7Days}</span>
           {data.connectionId && (data.repliesOn
             ? <div className="row"><button className="ghost small" onClick={() => void run(() => api("POST", `${base}/connections/${data.connectionId}/send-enabled`, { enabled: false }), "Antworten gesperrt.")}>Antworten sperren</button></div>
@@ -331,7 +338,7 @@ function LiveChatSettings({ base }: { base: string }) {
               ))}
         </div>
       )}
-      <p className="muted small">Besucher schreiben ohne Anmeldung; Name und E-Mail sind freiwillig und nicht geprüft. Bestelldaten deshalb nur nennen, wenn die Angaben zur Bestellung passen. Antworten sehen Besucher, solange die Seite offen ist oder wenn sie mit demselben Browser wiederkommen. Dateien und eine Benachrichtigung per Mail gibt es im Chat noch nicht.</p>
+      <p className="muted small">Besucher schreiben ohne Anmeldung; Name und E-Mail sind freiwillig und nicht geprüft. Bestelldaten deshalb nur nennen, wenn die Angaben zur Bestellung passen. Antworten sehen Besucher, solange die Seite offen ist oder wenn sie mit demselben Browser wiederkommen; wer eine E-Mail angegeben hat, bekommt die Antwort sonst per Mail mit einem Link zurück in den Chat (14 Tage gültig). Antwortet der Besucher auf diese Mail, landet das als neuer Mail-Fall im Posteingang. Dateien gibt es im Chat noch nicht.</p>
       {error && <p className="error">{error}</p>}
       {notice && <p className="notice ok">{notice}</p>}
     </div>

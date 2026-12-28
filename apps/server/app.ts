@@ -59,7 +59,7 @@ import {
 import { attachReturnLabel, caseReturnLabels, checkDhlReturnConnection, createReturnLabel, deleteDhlReturnConnection, getDhlReturnSettings, previewReturnLabel, saveDhlReturnConnection } from "../../packages/services/dhl-returns.ts";
 import { listPlugins, setPluginEnabled } from "../../packages/services/plugins.ts";
 import { CHAT_WIDGET_JS } from "../../packages/core/chat-widget-script.ts";
-import { chatMessages, chatOriginAllowed, chatSend, chatStart, chatWidgetInfo, getChatSettings, rotateChatKey, saveChatSettings } from "../../packages/services/live-chat.ts";
+import { chatMessages, chatOriginAllowed, chatSend, chatSetEmail, chatStart, chatWidgetInfo, getChatSettings, rotateChatKey, saveChatSettings } from "../../packages/services/live-chat.ts";
 import { clientHash, getReturnPortalSettings, portalCheck, portalSubmit, publicPortalInfo, rotateReturnPortalKey, saveReturnPortalSettings } from "../../packages/services/return-portal.ts";
 import { createPhoneToken, deletePhoneConnection, getPhoneSettings, handlePhoneWebhook, phoneInvoiceRequest, phoneOrderStatus, savePhoneSettings, workspaceForToolToken } from "../../packages/services/phone.ts";
 import { AMAZON_CALLBACK_PATH, AMAZON_LOGIN_PATH, completeAmazonConsent, continueAmazonConsent, startAmazonConsent } from "../../packages/services/amazon-oauth.ts";
@@ -1000,7 +1000,7 @@ export async function buildServer(ctx: AppContext, opts: { logger?: boolean; eba
   // --- Live chat (plugin): owner settings + the public window -------------------
   app.get("/api/w/:ws/live-chat", async (req) => getChatSettings(ctx, await actor(req)));
   app.put("/api/w/:ws/live-chat", async (req) => {
-    await saveChatSettings(ctx, await actor(req), parse(z.object({ title: z.string().max(200).optional(), greeting: z.string().max(1000).optional(), allowedOrigins: z.array(z.string().max(300)).max(20).optional() }), req.body));
+    await saveChatSettings(ctx, await actor(req), parse(z.object({ title: z.string().max(200).optional(), greeting: z.string().max(1000).optional(), allowedOrigins: z.array(z.string().max(300)).max(20).optional(), mailNotices: z.boolean().optional() }), req.body));
     return { ok: true };
   });
   app.post("/api/w/:ws/live-chat/key", async (req) => {
@@ -1026,6 +1026,7 @@ export async function buildServer(ctx: AppContext, opts: { logger?: boolean; eba
   app.options("/chat/:key", chatPreflight);
   app.options("/chat/:key/start", chatPreflight);
   app.options("/chat/:key/messages", chatPreflight);
+  app.options("/chat/:key/email", chatPreflight);
   const chatToken = (req: FastifyRequest) => String(req.headers["x-supportx-chat-token"] ?? "");
   const origin = (req: FastifyRequest) => (typeof req.headers.origin === "string" ? req.headers.origin : undefined);
   const chatPost = { bodyLimit: 16_000 };
@@ -1049,6 +1050,12 @@ export async function buildServer(ctx: AppContext, opts: { logger?: boolean; eba
     if (!(await chatCors(req, reply))) return reply.status(404).send(chatNotFound);
     const body = parse(z.object({ text: z.string().max(8000) }), req.body);
     const answer = await chatSend(ctx, (req.params as { key: string }).key, origin(req), chatToken(req), body.text);
+    return answer ? reply.send(answer) : reply.status(404).send(chatNotFound);
+  });
+  app.post("/chat/:key/email", chatPost, async (req, reply) => {
+    if (!(await chatCors(req, reply))) return reply.status(404).send(chatNotFound);
+    const body = parse(z.object({ email: z.string().max(254) }), req.body);
+    const answer = await chatSetEmail(ctx, (req.params as { key: string }).key, origin(req), chatToken(req), body.email);
     return answer ? reply.send(answer) : reply.status(404).send(chatNotFound);
   });
 

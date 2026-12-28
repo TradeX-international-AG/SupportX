@@ -4,6 +4,8 @@
  * Plain browser JavaScript, no dependencies, in a closed shadow root so shop styles
  * cannot break it (and it cannot break the shop). All text goes in via textContent.
  * The visitor token stays in this browser's localStorage for the shop's origin.
+ * A notice mail links back with "#supportx-chat=<token>": the window takes that token,
+ * removes it from the address bar and opens.
  */
 export const CHAT_WIDGET_JS = String.raw`(function () {
   "use strict";
@@ -15,6 +17,15 @@ export const CHAT_WIDGET_JS = String.raw`(function () {
   var store = "supportx-chat:" + key;
   var token = null;
   try { token = localStorage.getItem(store); } catch (e) {}
+  var resumed = false;
+  var hashToken = /(?:^#|&)supportx-chat=(sxc_[A-Za-z0-9_-]{20,60})/.exec(location.hash || "");
+  if (hashToken) {
+    token = hashToken[1]; resumed = true;
+    try { localStorage.setItem(store, token); } catch (e) {}
+    try { history.replaceState(null, "", location.pathname + location.search); } catch (e) {}
+  }
+  var byMail = false;
+  var emailSet = false;
   var shown = {};
   var timer = null;
 
@@ -47,6 +58,7 @@ export const CHAT_WIDGET_JS = String.raw`(function () {
     ".send{padding:8px;border:0;border-radius:8px;background:#111;color:#fff;cursor:pointer}",
     ".send[disabled]{opacity:.5;cursor:default}",
     ".err{color:#b91c1c;font-size:12px}",
+    ".mailrow{display:flex;gap:6px;padding:8px 10px 0}.mailrow input{flex:1}.mailrow button{padding:6px 10px;border:1px solid #111;border-radius:8px;background:#fff;color:#111;cursor:pointer}",
   ].join("");
   root.appendChild(style);
 
@@ -77,8 +89,16 @@ export const CHAT_WIDGET_JS = String.raw`(function () {
   var send = el("button", "send", "Senden"); send.type = "submit";
   var err = el("div", "err", "");
   var privacy = el("div", "note", "Ihre Nachricht und die Antwort werden für die Bearbeitung gespeichert.");
-  form.appendChild(name); form.appendChild(mail); form.appendChild(text); form.appendChild(send); form.appendChild(err); form.appendChild(privacy);
-  panel.appendChild(head); panel.appendChild(log); panel.appendChild(form);
+  var mailHint = el("div", "note", "");
+  form.appendChild(name); form.appendChild(mail); form.appendChild(text); form.appendChild(send); form.appendChild(err); form.appendChild(mailHint); form.appendChild(privacy);
+  // After the first message: offer the mail notice if no address was given yet.
+  var mailRow = el("form", "mailrow");
+  mailRow.hidden = true;
+  var later = el("input"); later.type = "email"; later.placeholder = "E-Mail für die Antwort"; later.maxLength = 254; later.autocomplete = "email";
+  later.setAttribute("aria-label", "E-Mail für die Antwort");
+  var laterBtn = el("button", "", "Speichern"); laterBtn.type = "submit";
+  mailRow.appendChild(later); mailRow.appendChild(laterBtn);
+  panel.appendChild(head); panel.appendChild(log); panel.appendChild(mailRow); panel.appendChild(form);
   root.appendChild(panel); root.appendChild(btn);
 
   function render(messages) {
@@ -90,11 +110,18 @@ export const CHAT_WIDGET_JS = String.raw`(function () {
     }
     log.scrollTop = log.scrollHeight;
   }
-  function started() { name.hidden = true; mail.hidden = true; }
+  function hint() {
+    if (!byMail) { mailHint.textContent = ""; mailRow.hidden = true; return; }
+    if (!token) { mailHint.textContent = "Mit E-Mail schicken wir die Antwort auch per Mail, falls Sie das Fenster schließen."; mailRow.hidden = true; return; }
+    mailHint.textContent = emailSet ? "Sie können das Fenster schließen: Die Antwort kommt dann auch per Mail." : "";
+    mailRow.hidden = emailSet;
+  }
+  function seen(d) { if (d && typeof d.emailSet === "boolean") emailSet = d.emailSet; hint(); }
+  function started() { name.hidden = true; mail.hidden = true; hint(); }
   function poll() {
     if (!token) return;
-    call("GET", "/messages").then(function (d) { render(d.messages || []); }, function (e) {
-      if (e.status === 404) { token = null; try { localStorage.removeItem(store); } catch (x) {} name.hidden = false; mail.hidden = false; }
+    call("GET", "/messages").then(function (d) { render(d.messages || []); seen(d); }, function (e) {
+      if (e.status === 404) { token = null; try { localStorage.removeItem(store); } catch (x) {} name.hidden = false; mail.hidden = false; hint(); }
     });
   }
   function open(on) {
@@ -115,15 +142,29 @@ export const CHAT_WIDGET_JS = String.raw`(function () {
       if (d.token) { token = d.token; try { localStorage.setItem(store, token); } catch (e) {} started(); }
       text.value = "";
       render(d.messages || []);
+      seen(d);
     }, function (e) { err.textContent = e.message || "Senden ging nicht. Bitte später noch einmal versuchen."; })
       .then(function () { send.disabled = false; });
+  });
+
+  mailRow.addEventListener("submit", function (ev) {
+    ev.preventDefault();
+    var v = later.value.trim();
+    if (!v || !token) return;
+    laterBtn.disabled = true; err.textContent = "";
+    call("POST", "/email", { email: v }).then(function (d) { seen(d); }, function (e) { err.textContent = e.message || "Speichern ging nicht."; })
+      .then(function () { laterBtn.disabled = false; });
   });
 
   call("GET", "").then(function (info) {
     title.textContent = info.title || "Chat";
     greet.textContent = info.greeting || "";
+    byMail = !!info.mailNotices;
+    if (byMail) mail.placeholder = "E-Mail (optional, für die Antwort per Mail)";
+    hint();
     if (token) started();
     document.body.appendChild(host);
+    if (resumed) open(true);
   }, function () { /* not allowed on this page or switched off: show nothing */ });
 })();
 `;

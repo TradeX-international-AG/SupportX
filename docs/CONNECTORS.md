@@ -277,6 +277,7 @@ Source: "GEL Daten Import API", Spezifikation 3.3 (25.11.2024), handed over by G
 - No remote provider: connector `packages/connectors/chat/live-chat.ts` (kind `live_chat`) only accepts a reply; the dispatcher then stores it as our own message in the thread (`recordChatReply`), which confirms the outbox entry. Visitor messages are stored on arrival (`packages/services/live-chat.ts`), not polled.
 - Public routes `/chat/widget.js`, `/chat/<key>`, `/chat/<key>/start`, `/chat/<key>/messages`. CORS only for the listed origins, never with credentials; the visitor token (`sxc_…`, stored as hash) travels in `x-supportx-chat-token`.
 - The visitor sees only their own messages and sent replies, never notes, drafts or other cases.
+- 0.45.0: reply by mail when the visitor left (job `chat.mail_notice`, 2 minutes after the reply is stored, table `chat_mail_notices`, one row per reply). Sent through `forwardMessage` (text mode) of the workspace's first mailbox that may send; marker header = notice id, ingestion treats the copy as our own. Route `/chat/<key>/email` lets a visitor add an address once. A link `<shop origin>/#supportx-chat=<resume token>` reopens the chat; the resume token is stored as hash and expires after 14 days.
 
 ## Shared implementation rules
 

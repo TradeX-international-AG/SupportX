@@ -404,7 +404,7 @@ function SetupCard({ setup, owner, onAction, graphMailbox, onSending, serverSend
   );
 }
 
-const JOB_LABEL: Record<string, string> = { "mail.sync": "Mails abrufen", "case.enrich": "Bestellung suchen", "case.draft": "Entwurf schreiben", "outbox.dispatch": "Versand", "outbox.reconcile": "Versand bestätigen", "mail.subscription": "Benachrichtigung erneuern" };
+const JOB_LABEL: Record<string, string> = { "mail.sync": "Mails abrufen", "case.enrich": "Bestellung suchen", "case.draft": "Entwurf schreiben", "outbox.dispatch": "Versand", "outbox.reconcile": "Versand bestätigen", "mail.subscription": "Benachrichtigung erneuern", "chat.mail_notice": "Chat-Antwort per Mail" };
 const JOB_STATUS: Record<string, string> = { queued: "wartet", running: "läuft", failed: "fehlgeschlagen" };
 
 /** Turns raw provider errors into a sentence that says what to do. */

@@ -104,6 +104,11 @@ export async function ingestMessage(tx: Tx, connection: ChannelConnectionRow, ru
           [ws, connection.id, recipients],
         )
         : null;
+    // A live-chat reply that also went out by mail (sendChatMailNotice): our own copy, no case.
+    const chatNotice = !forward && marker && /^[0-9a-f-]{36}$/i.test(marker)
+      ? await one<{ id: string }>(tx, "UPDATE chat_mail_notices SET state = 'confirmed', updated_at = now() WHERE workspace_id = $1 AND id = $2 AND connection_id = $3 AND state IN ('sending','sent','uncertain','confirmed') RETURNING id", [ws, marker, connection.id])
+      : null;
+    if (chatNotice) return "forward_echo";
     if (forward) {
       await tx.query("UPDATE message_forwards SET state = 'confirmed', external_message_id = $3, last_error = NULL, updated_at = now() WHERE workspace_id = $1 AND id = $2 AND state IN ('sending','sent','uncertain')", [ws, forward.id, message.externalMessageId]);
       return "forward_echo";

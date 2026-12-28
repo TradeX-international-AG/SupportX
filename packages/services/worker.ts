@@ -1,3 +1,4 @@
+import { sendChatMailNotice } from "./live-chat.ts";
 import { autoInvoice } from "./invoices.ts";
 import { autoParcelStatus, classifyCaseTopic, sortUnsortedCases } from "./automation.ts";
 import { autoCancelBeforeShipping, autoRefundUnderLimit } from "./auto-actions.ts";
@@ -84,6 +85,9 @@ export async function runJob(ctx: AppContext, job: JobRow): Promise<void> {
     }
     case "mail.subscription":
       await maintainSubscription(ctx, ws, p.connectionId!);
+      return;
+    case "chat.mail_notice":
+      await sendChatMailNotice(ctx, ws, p.outboxId!);
       return;
   }
 }

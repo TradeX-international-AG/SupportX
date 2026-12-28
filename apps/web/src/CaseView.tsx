@@ -74,7 +74,7 @@ interface CaseData {
   orderLink: null | { status: string; references_tried: string[]; candidates: Array<{ id: string; orderNumber?: string; matchedBy: string }>; external_order_id: string | null; matched_by: string | null; linked_by: string; error: string | null; snapshot: OrderSnapshot | null; retrieved_at: string | null };
   drafts: Draft[];
   approvals: Array<{ id: string; draft_id: string; draft_version: number; approved_at: string; expires_at: string; invalidated_at: string | null; invalidation_reason: string | null; approved_by: string }>;
-  outbox: Array<{ id: string; draft_id: string; state: string; body: string; attempts: number; last_error: string | null; expected_recipient: string; dispatched_at: string | null; created_at: string; updated_at: string }>;
+  outbox: Array<{ id: string; draft_id: string; state: string; body: string; attempts: number; last_error: string | null; expected_recipient: string; dispatched_at: string | null; created_at: string; updated_at: string; mail_notice_state?: string | null; mail_notice_to?: string | null; mail_notice_reason?: string | null }>;
   history: Array<{ action: string; actor_type: string; details: Rec; created_at: string }>;
   accounts: Array<{ id: string; name: string; platform: string }>;
   members: Array<{ id: string; display_name: string }>;
@@ -785,6 +785,7 @@ function ReplyBubble({ reply, echoed, canEdit, onResolve }: { reply: CaseData["o
       </div>
       <MessageBody text={reply.body} />
       {reply.last_error && <p className="small error">{reply.last_error}</p>}
+      {reply.mail_notice_state && <p className={`small ${reply.mail_notice_state === "uncertain" || reply.mail_notice_state === "failed" ? "error" : "muted"}`}>{chatMailNoticeLine(reply.mail_notice_state, reply.mail_notice_to ?? "", reply.mail_notice_reason ?? null)}</p>}
       {reply.state === "delivery_uncertain" && canEdit && (
         <div className="row wrap">
           <span className="small">Bitte in „Gesendete Elemente“ prüfen:</span>
@@ -794,6 +795,15 @@ function ReplyBubble({ reply, echoed, canEdit, onResolve }: { reply: CaseData["o
       )}
     </article>
   );
+}
+
+/** Live chat: whether the reply also went out by mail because the visitor had left the window. */
+function chatMailNoticeLine(state: string, to: string, reason: string | null): string {
+  if (state === "sent" || state === "confirmed") return `Besucher war nicht mehr im Chat: Antwort zusätzlich per Mail an ${to} geschickt.`;
+  if (state === "sending") return `Antwort wird zusätzlich per Mail an ${to} geschickt …`;
+  if (state === "uncertain") return `Unklar, ob die Mail an ${to} rausging (${reason ?? "keine Antwort vom Postfach"}). Bitte in „Gesendete Elemente“ prüfen; sie wird nicht noch einmal geschickt.`;
+  if (state === "failed") return `Mail an ${to} ging nicht raus: ${reason ?? "unbekannter Fehler"}`;
+  return `Keine Mail an ${to}: ${reason ?? "nicht nötig"}`;
 }
 
 /** The full message as received; long ones start folded. */
