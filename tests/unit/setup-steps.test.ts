@@ -132,6 +132,15 @@ test("OTTO is a mail market: tick off the mailbox in Partner Connect", () => {
   assert.match(otto.steps[0]!.title, /OTTO Partner Connect/);
 });
 
+test("sending: two accounts of one marketplace share the switch, on only when both are", () => {
+  const a = conn("m1", "mirakl_inbox", { send_enabled: true, default_source_platform: "shop_apotheke" });
+  const b = conn("m2", "mirakl_inbox", { send_enabled: true, default_source_platform: "shop_apotheke" });
+  const one = [{ connection_id: "m1", source_platform: "shop_apotheke" }];
+  assert.deepEqual(marketSetup("shop_apotheke", { ...empty, connections: [a, b], routes: one }).sending, { connectionId: "m1", on: false, also: ["m2"] });
+  const both = [...one, { connection_id: "m2", source_platform: "shop_apotheke" }];
+  assert.equal(marketSetup("shop_apotheke", { ...empty, connections: [a, b], routes: both }).sending!.on, true);
+});
+
 test("Microsoft card carries the send switch for plain e-mail (cases without a recognised marketplace)", () => {
   assert.equal(microsoftSetup(empty).sending, null, "no mailbox, no switch");
   const off = microsoftSetup({ ...empty, connections: [conn("g1", "microsoft_graph", { send_enabled: true })] });

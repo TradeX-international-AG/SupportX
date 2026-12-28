@@ -238,12 +238,15 @@ export function Settings({ workspaceId, role }: { workspaceId: string; role: Rol
               const setup = marketSetup(m, { ...data, confirmations: data.workspace.setup_confirmations });
               if (!setup.sending) return;
               if (on && !window.confirm(`Antworten für ${PLATFORM_LABEL[m]} freischalten?\n\nJede Antwort geht erst raus, wenn du sie im Fall freigibst. Die erste Antwort bitte einmal im Marktplatz kontrollieren.`)) return;
-              void act(() => api("POST", `${base}/connections/${setup.sending!.connectionId}/platform-sending`, { sourcePlatform: m, enabled: on }), () => on ? `Versand für ${PLATFORM_LABEL[m]} freigeschaltet.` : `Versand für ${PLATFORM_LABEL[m]} gesperrt.`);
+              // Several accounts of one marketplace (e.g. two Shop Apotheke shops) share the card's switch.
+              const ids = [setup.sending.connectionId, ...(setup.sending.also ?? [])];
+              void act(async () => { for (const id of ids) await api("POST", `${base}/connections/${id}/platform-sending`, { sourcePlatform: m, enabled: on }); }, () => on ? `Versand für ${PLATFORM_LABEL[m]} freigeschaltet.` : `Versand für ${PLATFORM_LABEL[m]} gesperrt.`);
             }}>
             {own.map((c) => connectionCard(c))}
             {owner && open("connect") && m === "ebay" && <EbayForm onCancel={closePanel} onSubmit={(body) => { closePanel(); void act(() => api("POST", `${base}/connections/ebay`, body), () => "eBay angelegt. Jetzt „Bei eBay anmelden“ klicken."); }} />}
             {owner && open("connect") && m === "kaufland" && <KauflandForm onCancel={closePanel} onSubmit={(body) => { closePanel(); void act(() => api("POST", `${base}/connections/kaufland`, body), () => "Kaufland verbunden. Bitte einmal „Verbindung testen“."); }} />}
-            {owner && open("connect") && isMiraklMarket(m) && <MiraklForm platform={m} name={PLATFORM_LABEL[m] ?? m} onCancel={closePanel} onSubmit={(body) => { closePanel(); void act(() => api("POST", `${base}/connections/mirakl`, body), () => `${PLATFORM_LABEL[m]} verbunden. Bitte einmal „Verbindung testen“.`); }} />}
+            {owner && isMiraklMarket(m) && own.length > 0 && !open("connect") && <div className="row"><button onClick={() => setPanel({ card: m, action: "connect" })}>Weiteres {PLATFORM_LABEL[m] ?? m}-Konto verbinden</button></div>}
+            {owner && open("connect") && isMiraklMarket(m) && <MiraklForm platform={m} name={PLATFORM_LABEL[m] ?? m} more={own.length > 0} onCancel={closePanel} onSubmit={(body) => { closePanel(); void act(() => api("POST", `${base}/connections/mirakl`, body), () => `${PLATFORM_LABEL[m]} verbunden. Bitte einmal „Verbindung testen“.`); }} />}
             {m === "otto" && <OttoApiSection base={base} owner={owner} />}
           </SetupCard>
         );
@@ -462,7 +465,7 @@ function ConnectionCard({ c, owner, duplicate, base, act, checkResult, credentia
   const status = c.paused ? { label: "Pausiert", cls: "pill warn" } : c.health === "ok" ? { label: "Verbunden", cls: "pill ok" } : c.health === "error" ? { label: "Fehler", cls: "pill bad" } : { label: "Noch nicht geprüft", cls: "pill muted" };
   const graph = c.kind === "microsoft_graph";
   const where = graph ? `im Microsoft-Postfach` : `bei ${connectionMarket(c)}`;
-  const ident = graph ? c.config.mailbox : c.kind === "ebay_messages" ? c.config.sellerUsername ?? "noch nicht angemeldet" : c.kind === "mirakl_inbox" ? c.config.baseUrl : c.config.storefronts?.length ? `Storefronts ${c.config.storefronts.join(", ")}` : "alle Storefronts";
+  const ident = graph ? c.config.mailbox : c.kind === "ebay_messages" ? c.config.sellerUsername ?? "noch nicht angemeldet" : c.kind === "mirakl_inbox" ? `${c.config.baseUrl}${c.config.shopId ? ` · Shop ${c.config.shopId}` : ""}` : c.config.storefronts?.length ? `Storefronts ${c.config.storefronts.join(", ")}` : "alle Storefronts";
   const ebayLogin = () => act(async () => { const r = await api<{ url: string }>("POST", `${base}/connections/${c.id}/ebay/authorize`); window.location.assign(r.url); });
   const remove = () => {
     if (!window.confirm(`Verbindung „${c.display_name}“ (${ident}) löschen?\n\nAlle Fälle, die über diese Verbindung geholt wurden, werden in SupportX mitgelöscht. ${where.charAt(0).toUpperCase() + where.slice(1)} bleibt alles unverändert.`)) return;
@@ -849,14 +852,16 @@ function CredentialsForm({ kind, onSubmit, onCancel }: { kind: ChannelKind; onSu
   );
 }
 
-function MiraklForm({ platform, name, onSubmit, onCancel }: { platform: string; name: string; onSubmit: (body: unknown) => void; onCancel: () => void }) {
-  const [form, setForm] = useState({ displayName: name, baseUrl: "", apiKey: "", shopId: "" });
+function MiraklForm({ platform, name, more, onSubmit, onCancel }: { platform: string; name: string; more?: boolean; onSubmit: (body: unknown) => void; onCancel: () => void }) {
+  // A further account (another shop or client at the same marketplace) needs its own name to tell the cases apart.
+  const [form, setForm] = useState({ displayName: more ? "" : name, baseUrl: "", apiKey: "", shopId: "" });
   const set = (key: keyof typeof form) => (e: { target: { value: string } }) => setForm({ ...form, [key]: e.target.value });
   return (
     <form className="stack inset" onSubmit={(e) => { e.preventDefault(); onSubmit({ ...form, platform, apiKey: form.apiKey.trim(), shopId: form.shopId.trim() || undefined });  }}>
-      <h4>{name} verbinden</h4>
+      <h4>{more ? `Weiteres ${name}-Konto verbinden` : `${name} verbinden`}</h4>
+      {more && <p className="muted small">Für einen zweiten Shop oder Mandanten bei {name}. Jedes Konto wird für sich abgerufen, im Fall steht der Name des Kontos. Liegen beide Shops unter demselben Benutzer und Schlüssel, bei jedem die Shop-ID eintragen.</p>}
       <p className="muted small">{name} läuft auf Mirakl. Adresse und API-Schlüssel stehen im Mirakl-Backoffice oben rechts unter dem Benutzer → API-Schlüssel. Gelesen wird automatisch beim Öffnen von SupportX, danach alle 10 Min., solange der Posteingang offen ist, und per Klick auf „Jetzt abrufen“.</p>
-      <label>Name<input value={form.displayName} onChange={set("displayName")} required /></label>
+      <label>Name<input value={form.displayName} placeholder={more ? `z. B. ${name} Österreich` : undefined} onChange={set("displayName")} required /></label>
       <label>Adresse der Instanz<input placeholder="https://….mirakl.net" value={form.baseUrl} onChange={set("baseUrl")} required /></label>
       <HiddenField label="API-Schlüssel" value={form.apiKey} onChange={(v) => setForm({ ...form, apiKey: v })} />
       <label>Shop-ID (nur bei mehreren Shops)<input value={form.shopId} onChange={set("shopId")} /></label>

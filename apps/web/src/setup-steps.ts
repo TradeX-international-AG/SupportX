@@ -30,7 +30,7 @@ export interface ChannelSetup {
   /** First open step. */
   next: SetupStep | null;
   /** Replies for this marketplace: which connection sends them and whether that is allowed. Null until connected. */
-  sending?: { connectionId: string; on: boolean } | null;
+  sending?: { connectionId: string; on: boolean; also?: string[] } | null;
 }
 
 export interface SetupInput {
@@ -114,7 +114,7 @@ export function microsoftSetup(input: SetupInput): ChannelSetup {
   ];
   const err = graph.find((c) => c.health === "error" && !c.paused)?.last_error ?? null;
   // Plain support mails (no marketplace recognised) are replied to as "email"; this card unlocks that route.
-  return { ...finish("microsoft", "Microsoft-Postfach", "Grundlage für Amazon, DocMorris und Shopify", steps, graph.some(healthy), err), sending: sendingOf("email", graph.find(healthy), input) };
+  return { ...finish("microsoft", "Microsoft-Postfach", "Grundlage für Amazon, DocMorris und Shopify", steps, graph.some(healthy), err), sending: sendingOf("email", graph.filter(healthy).slice(0, 1), input) };
 }
 
 /** The stored order system, if it is this one (rows without provider are weclapp). */
@@ -159,7 +159,7 @@ export function marketSetup(market: Market, input: SetupInput): ChannelSetup {
       ];
       if (!steps[1]!.action) delete steps[1]!.action;
       const err = own.find((c) => c.health === "error" && !c.paused)?.last_error ?? null;
-      return { ...finish(market, LABEL[market], WAY[market], steps, own.some(healthy), err), sending: sendingOf(market, own.find(healthy), input) };
+      return { ...finish(market, LABEL[market], WAY[market], steps, own.some(healthy), err), sending: sendingOf(market, own.filter(healthy), input) };
     }
     const steps: SetupStep[] = [{ key: "connect", ...ZUGANG[market as ApiMarket], done: own.length > 0, action: "connect" }];
     if (market === "ebay") steps.push({ key: "ebay_login", title: "Bei eBay mit dem Verkäuferkonto anmelden", done: own.some((c) => !!c.config.sellerUsername), action: "ebay_login" });
@@ -169,7 +169,7 @@ export function marketSetup(market: Market, input: SetupInput): ChannelSetup {
     const err = own.find((c) => c.health === "error" && !c.paused)?.last_error ?? null;
     // Keys refused by the marketplace: the next thing to do is to enter new ones, not to test again.
     if (err && rejectedKeys(err) && !own.some(healthy)) steps[0] = { key: "connect", title: "Zugangsdaten erneuern", hint: `${LABEL[market]} lehnt die gespeicherten Schlüssel ab. Neue eintragen, Fälle und Einstellungen bleiben erhalten.`, done: false, action: "credentials" };
-    return { ...finish(market, LABEL[market], WAY[market], steps, own.some(healthy), err), sending: sendingOf(market, own.find(healthy), input) };
+    return { ...finish(market, LABEL[market], WAY[market], steps, own.some(healthy), err), sending: sendingOf(market, own.filter(healthy), input) };
   }
   const graph = input.connections.filter((c) => c.kind === "microsoft_graph");
   const mailboxOk = graph.some(healthy);
@@ -183,13 +183,18 @@ export function marketSetup(market: Market, input: SetupInput): ChannelSetup {
     { key: "mailbox", title: "Microsoft-Postfach verbunden und geprüft", hint: "Siehe Karte „Microsoft-Postfach“.", done: mailboxOk },
   ];
   const connected = !!confirmed && mailboxOk;
-  return { ...finish(market, LABEL[market], WAY[market], steps, connected, null), sending: connected ? sendingOf(market, graph.find(healthy), input) : null };
+  return { ...finish(market, LABEL[market], WAY[market], steps, connected, null), sending: connected ? sendingOf(market, graph.filter(healthy).slice(0, 1), input) : null };
 }
 
-function sendingOf(market: Market | "email", connection: SetupInput["connections"][number] | undefined, input: SetupInput): ChannelSetup["sending"] {
-  if (!connection) return null;
-  const routed = input.routes.some((r) => r.connection_id === connection.id && r.source_platform === market);
-  return { connectionId: connection.id, on: routed && !!connection.send_enabled };
+/**
+ * One switch per marketplace card. A marketplace can have several accounts (e.g. two
+ * Shop Apotheke shops): the switch covers all healthy ones and is on only when each is.
+ */
+function sendingOf(market: Market | "email", connections: ReadonlyArray<SetupInput["connections"][number]>, input: SetupInput): ChannelSetup["sending"] {
+  const [first, ...rest] = connections;
+  if (!first) return null;
+  const isOn = (c: SetupInput["connections"][number]) => input.routes.some((r) => r.connection_id === c.id && r.source_platform === market) && !!c.send_enabled;
+  return { connectionId: first.id, on: connections.every(isOn), ...(rest.length ? { also: rest.map((c) => c.id) } : {}) };
 }
 
 function fmtDay(iso: string): string {

@@ -124,6 +124,29 @@ describe("Shop Apotheke (Mirakl)", () => {
   });
 });
 
+describe("Shop Apotheke with two accounts (shops or clients)", () => {
+  it("reads both accounts into their own cases and refuses the same shop twice", async () => {
+    h = await createHarness();
+    const s = await seedWorkspace(h);
+    const first = await startFakeMirakl({ apiKey: "key-de" });
+    const second = await startFakeMirakl({ apiKey: "key-at" });
+    closers.push(() => first.close(), () => second.close());
+    first.addThread({ id: "th-de", topic: "Lieferung", orderId: "SA-1", customerId: "c-1", customerName: "Kundin Eins", text: "Wo bleibt mein Paket?" });
+    second.addThread({ id: "th-at", topic: "Lieferung", orderId: "SA-2", customerId: "c-2", customerName: "Kunde Zwei", text: "Paket fehlt." });
+    const de = await createMiraklConnection(h.ctx, s.owner, { displayName: "Shop Apotheke", baseUrl: first.baseUrl, apiKey: "key-de" });
+    const at = await createMiraklConnection(h.ctx, s.owner, { displayName: "Shop Apotheke 2", baseUrl: second.baseUrl, apiKey: "key-at" });
+    await sync(s, de);
+    await sync(s, at);
+    const cases = await many<{ connection_id: string; source_platform: string }>(h.ctx.db, "SELECT connection_id, source_platform FROM conversations WHERE workspace_id = $1 ORDER BY connection_id = $2 DESC", [s.workspaceId, de]);
+    assert.deepEqual(cases.map((c) => [c.connection_id, c.source_platform]), [[de, "shop_apotheke"], [at, "shop_apotheke"]]);
+
+    // Same instance, same key, no shop ID: every message would arrive twice.
+    await rejectsWith(createMiraklConnection(h.ctx, s.owner, { displayName: "Doppelt", baseUrl: `${first.baseUrl}/`, apiKey: "key-de" }), "CONFLICT");
+    // Same key for a second shop of the same user: allowed with its shop ID.
+    await createMiraklConnection(h.ctx, s.owner, { displayName: "Shop Apotheke Shop 2", baseUrl: first.baseUrl, apiKey: "key-de", shopId: "2002" });
+  });
+});
+
 describe("Shop Apotheke read while the inbox is open", () => {
   it("queues a throttled read when the inbox is displayed and flags stale connections", async () => {
     h = await createHarness();

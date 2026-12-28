@@ -527,9 +527,31 @@ export async function createMiraklConnection(
     pollIntervalSec: 900,
   };
   validateOffline(ctx, "mirakl_inbox", config, input.apiKey.trim());
-  return withTx(ctx.db, (tx) =>
-    insertChannel(tx, actor, { kind: "mirakl_inbox", displayName: input.displayName.trim() || PLATFORM_NAMES[platform], config, secretPurpose: "mirakl_api_key", secret: input.apiKey.trim(), platform, defaultMerchantAccountId: input.defaultMerchantAccountId }, ctx),
+  return withTx(ctx.db, async (tx) => {
+    await assertNewMiraklAccess(ctx, tx, actor.workspaceId, config, input.apiKey.trim());
+    return insertChannel(tx, actor, { kind: "mirakl_inbox", displayName: input.displayName.trim() || PLATFORM_NAMES[platform], config, secretPurpose: "mirakl_api_key", secret: input.apiKey.trim(), platform, defaultMerchantAccountId: input.defaultMerchantAccountId }, ctx);
+  });
+}
+
+const miraklHost = (url: string) => url.trim().replace(/\/+$/, "").toLowerCase();
+
+/**
+ * Several Mirakl accounts per workspace are fine (e.g. two shops or clients at Shop
+ * Apotheke). The same shop twice is not: every message would arrive as two cases.
+ * Same shop = same instance, same API key and same shop ID (none = the key's default shop).
+ */
+async function assertNewMiraklAccess(ctx: AppContext, tx: Queryable, workspaceId: string, config: MiraklConnectionSettings, apiKey: string): Promise<void> {
+  const rows = await many<{ display_name: string; config: MiraklConnectionSettings; secret_id: string | null }>(
+    tx,
+    "SELECT display_name, config, secret_id FROM channel_connections WHERE workspace_id = $1 AND kind = 'mirakl_inbox'",
+    [workspaceId],
   );
+  for (const row of rows) {
+    if (miraklHost(row.config.baseUrl) !== miraklHost(config.baseUrl) || (row.config.shopId ?? "") !== (config.shopId ?? "") || !row.secret_id) continue;
+    if ((await ctx.secrets.read(tx, workspaceId, row.secret_id)) === apiKey) {
+      throw new ServiceError(409, "CONFLICT", `Dieser Shop ist schon als „${row.display_name}“ verbunden. Für einen zweiten Shop mit demselben Schlüssel die Shop-ID eintragen.`);
+    }
+  }
 }
 
 /**
