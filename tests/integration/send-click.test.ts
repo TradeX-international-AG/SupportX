@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { after, afterEach, describe, it } from "node:test";
 import { setSendEnabled, verifyReplyRoute } from "../../packages/services/connections.ts";
 import type { ServiceError } from "../../packages/services/context.ts";
-import { dispatchOutbox, editDraft, requestRedraft, sendDraft } from "../../packages/services/replies.ts";
+import { dispatchOutbox, editDraft, refundReplyDraft, requestRedraft, sendDraft } from "../../packages/services/replies.ts";
 import { drainJobs } from "../../packages/services/worker.ts";
 import { many, one } from "../../packages/storage/db.ts";
 import { caseByThread, closeDb, createHarness, currentDraft, loadDemoMails, seedWorkspace, syncAndDrain, type Harness } from "./harness.ts";
@@ -103,6 +103,27 @@ describe("Senden ohne Freigabeschritt", () => {
     assert.equal(await status(), "closed");
     // Answered now: no second closing reply.
     await rejectsWith(requestRedraft(h!.ctx, s.agent, conv.id, "wrap_up"), "NOTHING_OPEN");
+  });
+
+  it("the reply from 'Bestellung erstatten' closes the case once sent and puts it on the refund list", async () => {
+    const { s, conv } = await amazonCase("enabled");
+    const { draftId } = await refundReplyDraft(h!.ctx, s.agent, conv.id);
+    const draft = (await currentDraft(h!, s, conv.id))!;
+    assert.equal(draft.id, draftId);
+    const row = async () => (await one<{ status: string; outcome: string | null }>(h!.ctx.db, "SELECT status, outcome FROM conversations WHERE id = $1", [conv.id]))!;
+    assert.notEqual((await row()).status, "closed", "still open until the reply is sent");
+    const outboxId = await sendDraft(h!.ctx, s.agent, draft.id, { expectedVersion: draft.version, acknowledgeWarnings: true });
+    assert.equal(await dispatchOutbox(h!.ctx, s.workspaceId, outboxId), "provider_accepted");
+    assert.deepEqual(await row(), { status: "closed", outcome: "refund" });
+  });
+
+  it("keeps an outcome the agent already chose when the refund reply is sent", async () => {
+    const { s, conv } = await amazonCase("enabled");
+    await h!.ctx.db.query("UPDATE conversations SET outcome = 'partial_refund' WHERE id = $1", [conv.id]);
+    await refundReplyDraft(h!.ctx, s.agent, conv.id);
+    const draft = (await currentDraft(h!, s, conv.id))!;
+    await dispatchOutbox(h!.ctx, s.workspaceId, await sendDraft(h!.ctx, s.agent, draft.id, { expectedVersion: draft.version, acknowledgeWarnings: true }));
+    assert.equal((await one<{ outcome: string }>(h!.ctx.db, "SELECT outcome FROM conversations WHERE id = $1", [conv.id]))!.outcome, "partial_refund");
   });
 
   it("any other reply still waits for the customer", async () => {

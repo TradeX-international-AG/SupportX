@@ -758,9 +758,18 @@ export async function dispatchOutbox(ctx: AppContext, workspaceId: string, outbo
     if (outcome.state === "provider_accepted") {
       await tx.query("UPDATE outbox SET state = 'provider_accepted', external_message_id = $3, last_error = NULL, updated_at = now() WHERE workspace_id = $1 AND id = $2 AND state = 'dispatching'", [workspaceId, outboxId, outcome.externalMessageId ?? null]);
       await tx.query("UPDATE drafts SET status = 'sent', updated_at = now() WHERE workspace_id = $1 AND id = $2", [workspaceId, reserved.row.draft_id]);
-      // A closing reply ("Erledigt" with an open question) closes the case; any other reply waits for the customer.
+      // A closing reply ("Erledigt" with an open question) and the reply from "Bestellung erstatten" or
+      // the cancellation close the case; any other reply waits for the customer. Refund and cancellation
+      // also record the outcome when none is set yet, so a refund lands on the refund list (still open there).
       await tx.query(
-        "UPDATE conversations SET status = CASE WHEN EXISTS (SELECT 1 FROM drafts d WHERE d.workspace_id = $1 AND d.id = $3 AND d.decision = 'wrap_up') THEN 'closed' ELSE 'waiting' END, snooze_until = NULL, updated_at = now() WHERE workspace_id = $1 AND id = $2",
+        `UPDATE conversations c SET
+           status = CASE WHEN d.decision IN ('wrap_up','refund','cancel') THEN 'closed' ELSE 'waiting' END,
+           outcome = CASE WHEN c.outcome IS NULL AND d.decision = 'refund' THEN 'refund' WHEN c.outcome IS NULL AND d.decision = 'cancel' THEN 'other' ELSE c.outcome END,
+           outcome_note = CASE WHEN c.outcome IS NULL AND d.decision = 'refund' THEN 'Erstattung angekündigt („Bestellung erstatten“).' WHEN c.outcome IS NULL AND d.decision = 'cancel' THEN 'Storno bestätigt (Auftrag in weclapp storniert).' ELSE c.outcome_note END,
+           outcome_at = CASE WHEN c.outcome IS NULL AND d.decision IN ('refund','cancel') THEN now() ELSE c.outcome_at END,
+           snooze_until = NULL, updated_at = now()
+         FROM (SELECT (SELECT decision FROM drafts WHERE workspace_id = $1 AND id = $3) AS decision) d
+         WHERE c.workspace_id = $1 AND c.id = $2`,
         [workspaceId, reserved.row.conversation_id, reserved.row.draft_id],
       );
       await enqueue(tx, { workspaceId, type: "outbox.reconcile", payload: { outboxId }, dedupeKey: `outbox.reconcile:${outboxId}`, delayMs: 60_000, maxAttempts: 3 });

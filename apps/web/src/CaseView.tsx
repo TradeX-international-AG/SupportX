@@ -335,17 +335,21 @@ export function CaseView({ workspaceId, caseId, role, onChanged, onOpenCase }: {
       )}
       {(data.forwards ?? []).filter((f) => f.message_id === null).map((f) => <ForwardLog key={f.id} forward={f} canEdit={canEdit} onResolve={resolveForward} />)}
       {closing && canEdit && (
-        <CloseCase key={c.outcome ?? "none"} data={data} openQuestion={data.resolveAt?.state === "open"} hasDraft={data.drafts.length > 0} onCancel={() => setClosing(false)}
-          onClose={async (outcome, note, amount, wrapUp) => {
+        <CloseCase key={c.outcome ?? "none"} data={data} openQuestion={data.resolveAt?.state === "open"} hasDraft={data.drafts.length > 0} closingDraft={closesOnSend(draft?.decision) ? draft!.decision! : null} onCancel={() => setClosing(false)}
+          onClose={async (outcome, note, amount, mode) => {
             setClosing(false);
             const refund = outcome === "refund" || outcome === "partial_refund";
+            const listed = refund ? " Die Erstattung steht auf der Erstattungsliste." : "";
             await act(async () => {
               if (outcome !== undefined) await api("POST", `${base}/cases/${caseId}/outcome`, { outcome, note, ...(amount !== undefined ? { amount } : {}) });
               // An open question gets a closing reply first; the case is closed when it is sent.
-              if (wrapUp) await api("POST", `${base}/cases/${caseId}/redraft`, { decision: "wrap_up" });
-              else await api("POST", `${base}/cases/${caseId}/status`, { status: "closed" });
-            }, wrapUp
-              ? `Die Abschluss-Antwort mit Dank wird geschrieben und erscheint unten im Antwortfeld. Bitte lesen und senden, danach ist der Fall erledigt.${refund ? " Die Erstattung steht auf der Erstattungsliste." : ""}`
+              // A waiting "Bestellung erstatten" reply already closes the case when it is sent.
+              if (mode === "wrap_up") await api("POST", `${base}/cases/${caseId}/redraft`, { decision: "wrap_up" });
+              else if (mode === "close") await api("POST", `${base}/cases/${caseId}/status`, { status: "closed" });
+            }, mode === "wrap_up"
+              ? `Die Abschluss-Antwort mit Dank wird geschrieben und erscheint unten im Antwortfeld. Bitte lesen und senden, danach ist der Fall erledigt.${listed}`
+              : mode === "send_draft"
+              ? `Gespeichert. Bitte die Antwort unten senden, danach ist der Fall erledigt.${listed}`
               : [refund ? "Erledigt. Die Erstattung steht auf der Erstattungsliste." : "Erledigt.", data.resolveAt ? RESOLVE_NOTICE[data.resolveAt.state] : ""].filter(Boolean).join(" "));
           }} />
       )}
@@ -982,15 +986,22 @@ function RefundPill({ data }: { data: CaseData }) {
 const CLOSE_OUTCOMES = ["refund", "partial_refund", "replacement", "return", "none", "other"] as const;
 
 /** Asked when a case is set to "Erledigt": what was done, and for a refund the amount. */
-function CloseCase({ data, openQuestion, hasDraft, onClose, onCancel }: { data: CaseData; openQuestion: boolean; hasDraft: boolean; onClose: (outcome: string | undefined, note: string, amount: string | null | undefined, wrapUp: boolean) => void; onCancel: () => void }) {
+/** Replies that close the case once sent (services/replies.ts dispatch): closing reply, "Bestellung erstatten", cancellation. */
+function closesOnSend(decision: string | null | undefined): boolean {
+  return decision === "wrap_up" || decision === "refund" || decision === "cancel";
+}
+
+type CloseMode = "wrap_up" | "send_draft" | "close";
+
+function CloseCase({ data, openQuestion, hasDraft, closingDraft, onClose, onCancel }: { data: CaseData; openQuestion: boolean; hasDraft: boolean; closingDraft: string | null; onClose: (outcome: string | undefined, note: string, amount: string | null | undefined, mode: CloseMode) => void; onCancel: () => void }) {
   const c = data.conversation;
-  const [outcome, setOutcome] = useState(c.outcome ?? "");
+  const [outcome, setOutcome] = useState(c.outcome ?? (closingDraft === "refund" ? "refund" : ""));
   const [note, setNote] = useState(c.outcome_note ?? "");
   const [amount, setAmount] = useState(enteredAmount(data));
   const isRefund = outcome === "refund" || outcome === "partial_refund";
   const full = fullAmount(data);
   return (
-    <form className="card close-case" onSubmit={(e) => { e.preventDefault(); onClose(outcome || undefined, note, isRefund ? amount.trim() || null : undefined, openQuestion); }}>
+    <form className="card close-case" onSubmit={(e) => { e.preventDefault(); onClose(outcome || undefined, note, isRefund ? amount.trim() || null : undefined, !openQuestion ? "close" : closingDraft ? "send_draft" : "wrap_up"); }}>
       <h3>Fall erledigen</h3>
       <p className="small muted">Was wurde gemacht? Bei einer Erstattung kommt der Fall mit Betrag auf die Erstattungsliste, dort wird abgehakt, wenn die Gutschrift in weclapp angelegt ist.</p>
       <div className="row wrap" role="radiogroup" aria-label="Was wurde gemacht?">
@@ -1014,13 +1025,16 @@ function CloseCase({ data, openQuestion, hasDraft, onClose, onCancel }: { data: 
       {outcome && (
         <label className="field close-case-note"><span>{isRefund ? "Vermerk" : "Vermerk (optional)"}</span><textarea rows={3} placeholder={isRefund ? "z. B. 25 % für fehlende Packung, keine Retoure" : "z. B. Ersatz mit DHL verschickt, Kunde informiert"} value={note} onChange={(e) => setNote(e.target.value)} /></label>
       )}
-      {openQuestion && (
+      {openQuestion && closingDraft && (
+        <p className="small notice">Im Antwortfeld liegt schon die Antwort „{DECISION_LABEL[closingDraft] ?? closingDraft}“. Sie beantwortet die letzte Kundennachricht: Speichern, dann unten lesen und senden, danach ist der Fall von selbst erledigt.</p>
+      )}
+      {openQuestion && !closingDraft && (
         <p className="small notice">Der Kunde hat auf seine letzte Nachricht noch keine Antwort, bei Amazon bleibt sie bis dahin offen. SupportX schreibt deshalb eine freundliche Abschluss-Antwort, die den Fall kurz zusammenfasst und sich bedankt. Du liest sie und sendest sie, danach ist der Fall erledigt.{hasDraft ? " Der Entwurf im Antwortfeld wird dabei ersetzt." : ""}</p>
       )}
       <div className="row wrap actions">
-        <button className="primary" type="submit">{openQuestion ? "Abschluss-Antwort schreiben" : isRefund ? "Erledigt, auf die Erstattungsliste" : "Erledigt"}</button>
-        {openQuestion && <button type="button" className="link" onClick={() => onClose(outcome || undefined, note, isRefund ? amount.trim() || null : undefined, false)}>Ohne Antwort erledigen</button>}
-        <button type="button" className="link" onClick={() => onClose(undefined, "", undefined, false)}>Ohne Angabe erledigen</button>
+        <button className="primary" type="submit">{openQuestion ? (closingDraft ? "Speichern, Antwort senden" : "Abschluss-Antwort schreiben") : isRefund ? "Erledigt, auf die Erstattungsliste" : "Erledigt"}</button>
+        {openQuestion && <button type="button" className="link" onClick={() => onClose(outcome || undefined, note, isRefund ? amount.trim() || null : undefined, "close")}>Ohne Antwort erledigen</button>}
+        <button type="button" className="link" onClick={() => onClose(undefined, "", undefined, "close")}>Ohne Angabe erledigen</button>
         <button type="button" className="link" onClick={onCancel}>Abbrechen</button>
       </div>
     </form>
@@ -1344,7 +1358,7 @@ type DraftJob =
   | { state: "failed"; decision: string | null; auto?: boolean; error: string; at: string }
   | { state: "skipped"; decision: string | null; at: string };
 
-const DECISION_LABEL: Record<string, string> = { customer_right: "Kunde hat recht", customer_wrong: "Kunde hat nicht recht", ask_customer: "Erst nachfragen", wrap_up: "Abschluss mit Dank", custom: "Individuell", invoice: "Rechnung senden", refund: "Bestellung erstatten" };
+const DECISION_LABEL: Record<string, string> = { customer_right: "Kunde hat recht", customer_wrong: "Kunde hat nicht recht", ask_customer: "Erst nachfragen", wrap_up: "Abschluss mit Dank", custom: "Individuell", invoice: "Rechnung senden", refund: "Bestellung erstatten", cancel: "Storno bestätigen" };
 const WRITER_NOTE: Record<string, string> = {
   own_key: "Die Antwort schreibt Claude über euren Schlüssel. Jede Antwort, auch der Vorschlag beim Eingang, kostet Claude-Guthaben (meist 3 bis 6 Cent).",
   installation: "Die Antwort schreibt Claude. Jede Antwort, auch der Vorschlag beim Eingang, kostet Claude-Guthaben (meist 3 bis 6 Cent).",
@@ -1483,7 +1497,7 @@ function DraftEditor(props: {
     <div className="draft">
       <div className="row wrap small">
         {draft.risks.map((r) => <span key={r} className="pill warn">Achtung: {RISK_LABEL[r] ?? r}</span>)}
-        <span className="muted">{draft.decision ? `${DECISION_LABEL[draft.decision] ?? draft.decision}, ` : ""}{!draft.decision && (draft.generated_by === "claude" || draft.generated_by === "rules") ? "Vorschlag beim Eingang, " : ""}Entwurf {draft.generated_by === "rules" ? "aus Vorlage" : draft.generated_by === "snippet" ? "aus Textbaustein" : draft.generated_by === "person" ? "nach deiner Vorgabe" : "von der KI"}{draft.example_count ? `, mit ${draft.example_count} ${draft.example_count === 1 ? "früheren Antwort" : "früheren Antworten"} eures Teams als Vorbild` : ""}{draft.status === "edited" ? ", bearbeitet" : ""}, {fmtDate(draft.updated_at)}{draft.decision === "wrap_up" ? ". Nach dem Senden ist der Fall erledigt." : ""}</span>
+        <span className="muted">{draft.decision ? `${DECISION_LABEL[draft.decision] ?? draft.decision}, ` : ""}{!draft.decision && (draft.generated_by === "claude" || draft.generated_by === "rules") ? "Vorschlag beim Eingang, " : ""}Entwurf {draft.generated_by === "rules" ? "aus Vorlage" : draft.generated_by === "snippet" ? "aus Textbaustein" : draft.generated_by === "person" ? "nach deiner Vorgabe" : "von der KI"}{draft.example_count ? `, mit ${draft.example_count} ${draft.example_count === 1 ? "früheren Antwort" : "früheren Antworten"} eures Teams als Vorbild` : ""}{draft.status === "edited" ? ", bearbeitet" : ""}, {fmtDate(draft.updated_at)}{closesOnSend(draft.decision) ? ". Nach dem Senden ist der Fall erledigt." : ""}</span>
       </div>
       <textarea ref={area} value={body} onChange={(e) => setBody(e.target.value)} rows={10} readOnly={!canEdit} />
       {canEdit && props.snippets.length > 0 && (
