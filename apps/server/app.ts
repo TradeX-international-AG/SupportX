@@ -447,7 +447,7 @@ export async function buildServer(ctx: AppContext, opts: { logger?: boolean; eba
     return { ok: true };
   });
   app.post("/api/w/:ws/cases/:id/redraft", async (req) => {
-    const body = parse(z.object({ decision: z.enum(["customer_right", "customer_wrong", "ask_customer"]) }), req.body);
+    const body = parse(z.object({ decision: z.enum(["customer_right", "customer_wrong", "ask_customer", "wrap_up"]) }), req.body);
     await requestRedraft(ctx, await actor(req), (req.params as { id: string }).id, body.decision);
     return { ok: true };
   });

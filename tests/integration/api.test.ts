@@ -108,6 +108,9 @@ describe("HTTP API: authentication, CSRF and workspace isolation", () => {
     assert.ok(seen.length > 0);
     assert.ok(seen.every((s) => s.includes('"decision":"customer_right"')), "the decision reaches the writer");
     assert.ok(seen.every((s) => !s.includes("INTERN: Kunde ist schwierig")));
+    // "Fall erledigen" with an open question asks for a closing reply (wrap_up); the API must accept it.
+    const wrapUp = await app.inject({ method: "POST", url, headers, payload: { decision: "wrap_up" } });
+    assert.equal(wrapUp.statusCode, 200, wrapUp.body);
   });
 
   it("changes the own password and ends the other sessions", async () => {
